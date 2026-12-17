@@ -50,10 +50,11 @@ func (s *Server) passkeyUser(ctx context.Context, u *store.User) (*passkeyUser, 
 type passkeyCeremony struct {
 	Session  webauthn.SessionData `json:"s"`
 	Redirect string               `json:"r,omitempty"`
+	UserID   int64                `json:"u,omitempty"`
 }
 
 func (s *Server) startCeremony(w http.ResponseWriter, purpose string, c passkeyCeremony) {
-	s.setCookie(w, s.cookies.passkey, s.signer.sign(purpose, c, passkeyCeremonyTTL), time.Now().Add(passkeyCeremonyTTL))
+	s.setCookie(w, s.cookies.passkey, s.signer.sign(purpose, c, passkeyCeremonyTTL), s.now().Add(passkeyCeremonyTTL))
 }
 
 // finishCeremony returns the ceremony started in this browser. Each
@@ -65,7 +66,7 @@ func (s *Server) finishCeremony(w http.ResponseWriter, r *http.Request, purpose 
 	}
 	s.clearCookie(w, s.cookies.passkey)
 	var pc passkeyCeremony
-	if s.signer.verify(purpose, c.Value, &pc) != nil || !s.nonces.use(purpose+":"+pc.Session.Challenge, time.Now().Add(passkeyCeremonyTTL)) {
+	if s.signer.verify(purpose, c.Value, &pc) != nil || !s.nonces.use(purpose+":"+pc.Session.Challenge, s.now().Add(passkeyCeremonyTTL)) {
 		return nil, false
 	}
 	return &pc, true
@@ -195,6 +196,19 @@ func (s *Server) handlePasskeyRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("passkey added", "user_id", a.User.ID, "name", name)
+	oldID := a.Session.ID
+	if newToken, rotated, err := s.store.RotateSession(
+		r.Context(), oldID,
+		s.cfg.Auth.EffectiveSessionCookieTTL(),
+		s.cfg.Auth.EffectiveSessionIdleTTL(),
+	); err == nil {
+		s.stepUp.revokeSession(oldID)
+		s.dbsc.revoke("reg", oldID)
+		s.setCookie(w, s.cookies.session, newToken, rotated.ExpiresAt)
+		w.Header().Set("X-CSRF-Token", rotated.CSRFToken)
+	} else {
+		s.log.Error("rotate session after passkey registration", "err", err)
+	}
 	writeJSON(w, http.StatusOK, passkeyView(pk))
 }
 

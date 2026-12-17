@@ -50,6 +50,11 @@ ssh:
 # the database; what this file sets wins.
 auth:
   session_ttl: 168h
+  # Short-lived session cookie (5m-10m), refreshed automatically by DBSC
+  # browsers; idle and absolute ceilings apply to all sessions.
+  # session_cookie_ttl: 10m
+  # session_idle_ttl: 1h
+  # session_max_ttl: 12h
   # Who may sign in. Admins can always sign in and see the admin page, and
   # users an administrator adds from the dashboard may sign in as well.
   admins: [you@example.com]

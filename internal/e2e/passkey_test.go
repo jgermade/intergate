@@ -240,8 +240,13 @@ func TestPasskeys(t *testing.T) {
 	if resp, _ := call(t, other, "DELETE", fmt.Sprintf("/api/account/passkeys/%d", id), nil); resp.StatusCode != http.StatusNotFound {
 		t.Errorf("another user removes the passkey: %d", resp.StatusCode)
 	}
-	if resp, _ := call(t, b, "DELETE", fmt.Sprintf("/api/account/passkeys/%d", id), nil); resp.StatusCode != http.StatusNoContent {
-		t.Errorf("remove passkey: %d", resp.StatusCode)
+	// Removing one requires step-up verification when the user has passkeys.
+	if resp, body := call(t, b, "DELETE", fmt.Sprintf("/api/account/passkeys/%d", id), nil); resp.StatusCode != http.StatusForbidden || !strings.Contains(body, `"step_up_required":true`) {
+		t.Errorf("remove passkey without step-up: %d %s", resp.StatusCode, body)
+	}
+	stepUpToken, newCSRF := h.stepUp(b, a)
+	if resp, body := sendWithHeaders(t, b, "DELETE", fmt.Sprintf("/api/account/passkeys/%d", id), nil, newCSRF, map[string]string{"X-Step-Up-Token": stepUpToken}); resp.StatusCode != http.StatusNoContent {
+		t.Errorf("remove passkey with step-up: %d %s", resp.StatusCode, body)
 	}
 	if _, body := call(t, b, "GET", "/api/account", nil); !strings.Contains(body, `"passkeys":[]`) {
 		t.Errorf("account after removing: %s", body)

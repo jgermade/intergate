@@ -107,11 +107,40 @@ func TestParseErrors(t *testing.T) {
 		"tcp over http":      base + "tcp:\n  ports: 1-1000\n",
 		"tcp too wide":       base + "tcp:\n  ports: 20000-40000\n",
 		"tcp no ports":       base + "tcp:\n  ports: 30000-30099\n  max_ports: -1\n",
+		"cookie ttl low":     strings.Replace(base, "auth:\n", "auth:\n  session_cookie_ttl: 2m\n", 1),
+		"cookie ttl high":    strings.Replace(base, "auth:\n", "auth:\n  session_cookie_ttl: 15m\n", 1),
+		"idle < cookie":      strings.Replace(base, "auth:\n", "auth:\n  session_cookie_ttl: 10m\n  session_idle_ttl: 5m\n", 1),
+		"max < idle":         strings.Replace(base, "auth:\n", "auth:\n  session_idle_ttl: 2h\n  session_max_ttl: 1h\n", 1),
 	}
 	for name, doc := range cases {
 		if _, err := Parse([]byte(doc)); err == nil {
 			t.Errorf("%s: expected an error", name)
 		}
+	}
+}
+
+func TestSessionTTLs(t *testing.T) {
+	t.Setenv("TEST_SECRET", "x")
+	cfg, err := Parse([]byte(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Auth.EffectiveSessionCookieTTL() != 10*time.Minute ||
+		cfg.Auth.EffectiveSessionIdleTTL() != time.Hour ||
+		cfg.Auth.EffectiveSessionMaxTTL() != 12*time.Hour {
+		t.Fatalf("defaults: cookie=%s idle=%s max=%s",
+			cfg.Auth.EffectiveSessionCookieTTL(), cfg.Auth.EffectiveSessionIdleTTL(), cfg.Auth.EffectiveSessionMaxTTL())
+	}
+	// A shorter legacy session_ttl caps effective lifetimes cleanly.
+	cfg, err = Parse([]byte(strings.Replace(base, "auth:\n", "auth:\n  session_ttl: 30m\n  session_cookie_ttl: 5m\n", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Auth.EffectiveSessionCookieTTL() != 5*time.Minute ||
+		cfg.Auth.EffectiveSessionIdleTTL() != 30*time.Minute ||
+		cfg.Auth.EffectiveSessionMaxTTL() != 30*time.Minute {
+		t.Fatalf("clamped: cookie=%s idle=%s max=%s",
+			cfg.Auth.EffectiveSessionCookieTTL(), cfg.Auth.EffectiveSessionIdleTTL(), cfg.Auth.EffectiveSessionMaxTTL())
 	}
 }
 

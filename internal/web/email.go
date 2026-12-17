@@ -208,7 +208,7 @@ func (s *Server) handleEmailLogin(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.log.Info("sign-in code not sent: address may not sign in", "email", email, "ip", s.clientIP(r))
 	}
-	s.setCookie(w, s.cookies.emailLogin, s.signer.sign("email-login", flow, ttl), time.Now().Add(ttl))
+	s.setCookie(w, s.cookies.emailLogin, s.signer.sign("email-login", flow, ttl), s.now().Add(ttl))
 	writeJSON(w, http.StatusOK, map[string]string{"email": email})
 }
 

@@ -278,6 +278,16 @@ type AdminConfig struct {
 
 type AuthConfig struct {
 	SessionTTL time.Duration `yaml:"session_ttl"`
+	// SessionCookieTTL is the lifetime of the short-lived session cookie
+	// (5m to 10m; default 10m). DBSC-capable browsers refresh it by proving
+	// possession of their device-bound key; other browsers sign in again
+	// when it expires.
+	SessionCookieTTL time.Duration `yaml:"session_cookie_ttl"`
+	// SessionIdleTTL ends a session after this much inactivity (default 1h).
+	SessionIdleTTL time.Duration `yaml:"session_idle_ttl"`
+	// SessionMaxTTL is the absolute lifetime of a session from sign-in
+	// regardless of activity or DBSC refreshes (default 12h).
+	SessionMaxTTL time.Duration `yaml:"session_max_ttl"`
 	// AllowEveryone lets any account with a verified email sign in. When
 	// false, only AllowedEmails, AllowedDomains and Admins can sign in.
 	AllowEveryone  bool     `yaml:"allow_everyone"`
@@ -291,6 +301,36 @@ type AuthConfig struct {
 	DisablePasskeys bool `yaml:"disable_passkeys"`
 	// Providers are optional OAuth sign-in providers.
 	Providers []ProviderConfig `yaml:"providers"`
+}
+
+// EffectiveSessionMaxTTL is the absolute session lifetime, capped by
+// SessionTTL when a shorter legacy value is configured.
+func (a AuthConfig) EffectiveSessionMaxTTL() time.Duration {
+	maxTTL := a.SessionMaxTTL
+	if a.SessionTTL > 0 && a.SessionTTL < maxTTL {
+		maxTTL = a.SessionTTL
+	}
+	return maxTTL
+}
+
+// EffectiveSessionIdleTTL is the inactivity timeout, never exceeding the
+// absolute session lifetime.
+func (a AuthConfig) EffectiveSessionIdleTTL() time.Duration {
+	idle := a.SessionIdleTTL
+	if maxTTL := a.EffectiveSessionMaxTTL(); idle > maxTTL {
+		idle = maxTTL
+	}
+	return idle
+}
+
+// EffectiveSessionCookieTTL is the short-lived cookie lifetime, never
+// exceeding the inactivity or absolute timeouts.
+func (a AuthConfig) EffectiveSessionCookieTTL() time.Duration {
+	cookie := a.SessionCookieTTL
+	if idle := a.EffectiveSessionIdleTTL(); cookie > idle {
+		cookie = idle
+	}
+	return cookie
 }
 
 type EmailConfig struct {
@@ -440,6 +480,15 @@ func (c *Config) setDefaults() {
 	if c.Auth.SessionTTL == 0 {
 		c.Auth.SessionTTL = 7 * 24 * time.Hour
 	}
+	if c.Auth.SessionCookieTTL == 0 {
+		c.Auth.SessionCookieTTL = 10 * time.Minute
+	}
+	if c.Auth.SessionIdleTTL == 0 {
+		c.Auth.SessionIdleTTL = time.Hour
+	}
+	if c.Auth.SessionMaxTTL == 0 {
+		c.Auth.SessionMaxTTL = 12 * time.Hour
+	}
 	if c.Admin.Socket == "" {
 		c.Admin.Socket = filepath.Join(c.DataDir, "admin.sock")
 	}
@@ -561,6 +610,15 @@ func (c *Config) validate() error {
 	}
 	if c.Auth.Email.CodeTTL < time.Minute || c.Auth.Email.CodeTTL > time.Hour {
 		return errors.New("auth.email.code_ttl must be between 1m and 1h")
+	}
+	if c.Auth.SessionCookieTTL < 5*time.Minute || c.Auth.SessionCookieTTL > 10*time.Minute {
+		return errors.New("auth.session_cookie_ttl must be between 5m and 10m")
+	}
+	if c.Auth.SessionIdleTTL < c.Auth.SessionCookieTTL {
+		return errors.New("auth.session_idle_ttl must be at least auth.session_cookie_ttl")
+	}
+	if c.Auth.SessionMaxTTL < c.Auth.SessionIdleTTL {
+		return errors.New("auth.session_max_ttl must be at least auth.session_idle_ttl")
 	}
 	seen := map[string]bool{}
 	for i, p := range c.Auth.Providers {

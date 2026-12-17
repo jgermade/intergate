@@ -63,6 +63,19 @@ export const register = async name => {
   return api("POST", "/account/passkeys?name=" + encodeURIComponent(name || ""), credentialJSON(credential))
 }
 
+// stepUp asks for a fresh passkey assertion for the signed-in user and
+// returns a single-use token to authorize a sensitive action.
+export const stepUp = async () => {
+  if (!supported) throw new ApiError(403, { error: "This browser does not support passkeys." })
+  const options = await api("POST", "/auth/step-up/options", {})
+  const publicKey = options.publicKey
+  publicKey.challenge = fromB64url(publicKey.challenge)
+  publicKey.allowCredentials = descriptors(publicKey.allowCredentials)
+  const credential = await navigator.credentials.get({ publicKey })
+  const result = await api("POST", "/auth/step-up", credentialJSON(credential))
+  return result.step_up_token
+}
+
 // problem is what to tell the user when a ceremony failed, or "" when they
 // cancelled it themselves.
 export const problem = error => {

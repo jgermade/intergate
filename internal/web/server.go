@@ -88,9 +88,12 @@ type Server struct {
 	// connections that are not trusted proxies'.
 	untrusted throttle
 	log       *slog.Logger
+	now       func() time.Time
 	signer    signer
 	nonces    *nonceSet
 	codes     *codeStore
+	dbsc      *dbscStore
+	stepUp    *stepUpStore
 	webauthn  *webauthn.WebAuthn
 	cookies   cookieNames
 	providers []provider
@@ -107,7 +110,17 @@ type Server struct {
 }
 
 type cookieNames struct {
-	session, oauth, access, emailLogin, passkey, setup, setupOwner string
+	session, oauth, access, emailLogin, passkey, stepUp, setup, setupOwner string
+}
+
+// SetClock overrides the clock used for DBSC challenges, step-up tokens,
+// cookies and signed tokens (for tests).
+func (s *Server) SetClock(now func() time.Time) {
+	if now == nil {
+		now = time.Now
+	}
+	s.now = now
+	s.signer.now = now
 }
 
 // New builds the handler.
@@ -128,9 +141,12 @@ func New(o Options) (*Server, error) {
 		mailer:    o.Mailer,
 		mailerFor: o.MailerFor,
 		log:       o.Logger,
+		now:       time.Now,
 		signer:    signer{key: o.Secret},
 		nonces:    newNonceSet(),
 		codes:     newCodeStore(),
+		dbsc:      newDBSCStore(),
+		stepUp:    newStepUpStore(),
 		version:   o.Version,
 		hostKey:   o.HostKey,
 		wildcard:  o.Wildcard,
@@ -158,6 +174,7 @@ func New(o Options) (*Server, error) {
 		access:     prefix + "intergate-access",
 		emailLogin: prefix + "intergate-email",
 		passkey:    prefix + "intergate-passkey",
+		stepUp:     prefix + "intergate-stepup",
 		setup:      prefix + "intergate-setup",
 		setupOwner: prefix + "intergate-setup-owner",
 	}
@@ -254,6 +271,8 @@ func (s *Server) routes() http.Handler {
 	})
 	mux.HandleFunc("GET /auth/{provider}/login", s.handleOAuthLogin)
 	mux.HandleFunc("GET /auth/{provider}/callback", s.handleOAuthCallback)
+	mux.HandleFunc("POST "+dbscRegisterPath, s.handleDBSCRegister)
+	mux.HandleFunc("POST "+dbscRefreshPath, s.handleDBSCRefresh)
 	mux.HandleFunc("GET "+tunnelAuthPath, s.handleTunnelAuth)
 
 	// The API the app calls.
@@ -275,48 +294,52 @@ func (s *Server) routes() http.Handler {
 	}
 
 	user := s.requireUser
+	sensitive := func(h http.HandlerFunc) http.Handler { return s.requireUser(s.requireStepUp(h)) }
 	mux.Handle("POST /api/logout", user(s.handleLogout))
 	mux.Handle("GET /api/account", user(s.handleAccount))
 	mux.Handle("GET /api/account/keys", user(s.handleAccountKeys))
-	mux.Handle("POST /api/account/keys", user(s.handleAddAccountKeys))
+	mux.Handle("POST /api/account/keys", sensitive(s.handleAddAccountKeys))
 	mux.Handle("PATCH /api/account/keys/{id}", user(s.handleRenameAccountKey))
-	mux.Handle("DELETE /api/account/keys/{id}", user(s.handleDeleteAccountKey))
+	mux.Handle("DELETE /api/account/keys/{id}", sensitive(s.handleDeleteAccountKey))
 	if s.webauthn != nil {
+		mux.Handle("POST /api/auth/step-up/options", user(s.handleStepUpOptions))
+		mux.Handle("POST /api/auth/step-up", user(s.handleStepUp))
 		mux.Handle("POST /api/account/passkeys/options", user(s.handlePasskeyRegisterOptions))
-		mux.Handle("POST /api/account/passkeys", user(s.handlePasskeyRegister))
+		mux.Handle("POST /api/account/passkeys", sensitive(s.handlePasskeyRegister))
 		mux.Handle("PATCH /api/account/passkeys/{id}", user(s.handleRenamePasskey))
-		mux.Handle("DELETE /api/account/passkeys/{id}", user(s.handleDeletePasskey))
+		mux.Handle("DELETE /api/account/passkeys/{id}", sensitive(s.handleDeletePasskey))
 	}
 	mux.Handle("GET /api/subdomains", user(s.handleListSubdomains))
 	mux.Handle("GET /api/shared", user(s.handleShared))
-	mux.Handle("POST /api/subdomains", user(s.handleCreateSubdomain))
+	mux.Handle("POST /api/subdomains", sensitive(s.handleCreateSubdomain))
 	mux.Handle("GET /api/subdomains/{name}", user(s.handleSubdomain))
-	mux.Handle("PATCH /api/subdomains/{name}", user(s.handleUpdateSubdomain))
-	mux.Handle("DELETE /api/subdomains/{name}", user(s.handleDeleteSubdomain))
-	mux.Handle("POST /api/subdomains/{name}/keys", user(s.handleAddKeys))
+	mux.Handle("PATCH /api/subdomains/{name}", sensitive(s.handleUpdateSubdomain))
+	mux.Handle("DELETE /api/subdomains/{name}", sensitive(s.handleDeleteSubdomain))
+	mux.Handle("POST /api/subdomains/{name}/keys", sensitive(s.handleAddKeys))
 	mux.Handle("PATCH /api/subdomains/{name}/keys/{id}", user(s.handleRenameKey))
-	mux.Handle("DELETE /api/subdomains/{name}/keys/{id}", user(s.handleDeleteKey))
+	mux.Handle("DELETE /api/subdomains/{name}/keys/{id}", sensitive(s.handleDeleteKey))
 	mux.Handle("GET /api/subdomains/{name}/guests/candidates", user(s.handleGuestCandidates))
-	mux.Handle("POST /api/subdomains/{name}/guests", user(s.handleAddGuest))
-	mux.Handle("DELETE /api/subdomains/{name}/guests/{id}", user(s.handleDeleteGuest))
+	mux.Handle("POST /api/subdomains/{name}/guests", sensitive(s.handleAddGuest))
+	mux.Handle("DELETE /api/subdomains/{name}/guests/{id}", sensitive(s.handleDeleteGuest))
 	mux.Handle("POST /api/subdomains/{name}/disconnect", user(s.handleDisconnect))
-	mux.Handle("POST /api/subdomains/{name}/ports", user(s.handleAddPort))
-	mux.Handle("PATCH /api/subdomains/{name}/ports/{id}", user(s.handleUpdatePort))
-	mux.Handle("DELETE /api/subdomains/{name}/ports/{id}", user(s.handleDeletePort))
+	mux.Handle("POST /api/subdomains/{name}/ports", sensitive(s.handleAddPort))
+	mux.Handle("PATCH /api/subdomains/{name}/ports/{id}", sensitive(s.handleUpdatePort))
+	mux.Handle("DELETE /api/subdomains/{name}/ports/{id}", sensitive(s.handleDeletePort))
 
 	admin := func(h http.HandlerFunc) http.Handler { return s.requireUser(s.requireAdmin(h)) }
+	adminSensitive := func(h http.HandlerFunc) http.Handler { return s.requireUser(s.requireAdmin(s.requireStepUp(h))) }
 	mux.Handle("GET /api/admin/subdomains", admin(s.handleAdminSubdomains))
 	mux.Handle("GET /api/admin/users", admin(s.handleAdminUsers))
-	mux.Handle("POST /api/admin/users", admin(s.handleAdminCreateUser))
-	mux.Handle("PATCH /api/admin/users/{id}", admin(s.handleAdminUpdateUser))
-	mux.Handle("DELETE /api/admin/users/{id}", admin(s.handleAdminDeleteUser))
+	mux.Handle("POST /api/admin/users", adminSensitive(s.handleAdminCreateUser))
+	mux.Handle("PATCH /api/admin/users/{id}", adminSensitive(s.handleAdminUpdateUser))
+	mux.Handle("DELETE /api/admin/users/{id}", adminSensitive(s.handleAdminDeleteUser))
 	mux.Handle("GET /api/admin/email", admin(s.handleAdminRelay))
-	mux.Handle("POST /api/admin/email", admin(s.relayOwner(s.handleAdminRelayChange)))
-	mux.Handle("POST /api/admin/email/confirm", admin(s.relayOwner(s.handleAdminRelayConfirm)))
+	mux.Handle("POST /api/admin/email", admin(s.relayOwner(s.requireStepUp(s.handleAdminRelayChange))))
+	mux.Handle("POST /api/admin/email/confirm", admin(s.relayOwner(s.requireStepUp(s.handleAdminRelayConfirm))))
 	mux.Handle("DELETE /api/admin/email/pending", admin(s.relayOwner(s.handleAdminRelayCancel)))
 	mux.Handle("GET /api/admin/dns", admin(s.dnsAvailable(s.handleAdminDNS)))
-	mux.Handle("PUT /api/admin/dns", admin(s.dnsAvailable(s.dnsOwner(s.handleAdminDNSChange))))
-	mux.Handle("DELETE /api/admin/dns", admin(s.dnsAvailable(s.dnsOwner(s.handleAdminDNSDelete))))
+	mux.Handle("PUT /api/admin/dns", admin(s.dnsAvailable(s.dnsOwner(s.requireStepUp(s.handleAdminDNSChange)))))
+	mux.Handle("DELETE /api/admin/dns", admin(s.dnsAvailable(s.dnsOwner(s.requireStepUp(s.handleAdminDNSDelete)))))
 	mux.Handle("POST /api/admin/dns/retry", admin(s.dnsAvailable(s.dnsOwner(s.handleAdminDNSRetry))))
 
 	return s.securityHeaders(s.withSession(mux))
@@ -362,6 +385,15 @@ func (s *Server) withSession(next http.Handler) http.Handler {
 			sess, user, err := s.store.SessionByToken(r.Context(), c.Value)
 			switch {
 			case err == nil && s.cfg.UserAllowed(user.Email, user.Added, string(user.Role)):
+				// Slide the inactivity deadline (never past absolute expiry,
+				// and never extending the short-lived cookie expiry).
+				idleTTL := s.cfg.Auth.EffectiveSessionIdleTTL()
+				now := s.now()
+				if sess.IdleExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.IdleExpiresAt.Sub(now) < idleTTL-time.Minute {
+					if err := s.store.TouchSessionIdle(r.Context(), sess.ID, idleTTL); err != nil {
+						s.log.Warn("touch session idle", "err", err)
+					}
+				}
 				role := store.Role(s.cfg.UserRole(user.Email, string(user.Role)))
 				a := &authInfo{Session: sess, User: user, Role: role, Admin: role != store.RoleUser}
 				r = r.WithContext(context.WithValue(r.Context(), authKey, a))
@@ -374,7 +406,9 @@ func (s *Server) withSession(next http.Handler) http.Handler {
 				}
 				return
 			default:
-				s.clearCookie(w, s.cookies.session)
+				if r.URL.Path != dbscRefreshPath {
+					s.clearCookie(w, s.cookies.session)
+				}
 			}
 		}
 		next.ServeHTTP(w, r)
@@ -506,7 +540,7 @@ func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) setCookie(w http.ResponseWriter, name, value string, expires time.Time) {
-	http.SetCookie(w, &http.Cookie{
+	c := &http.Cookie{
 		Name:     name,
 		Value:    value,
 		Path:     "/",
@@ -514,7 +548,16 @@ func (s *Server) setCookie(w http.ResponseWriter, name, value string, expires ti
 		HttpOnly: true,
 		Secure:   s.cfg.Secure(),
 		SameSite: http.SameSiteLaxMode,
-	})
+	}
+	if !expires.IsZero() {
+		d := expires.Sub(s.now())
+		if d <= 0 {
+			c.MaxAge = -1
+		} else {
+			c.MaxAge = int((d + time.Second - 1) / time.Second)
+		}
+	}
+	http.SetCookie(w, c)
 }
 
 func (s *Server) clearCookie(w http.ResponseWriter, name string) {

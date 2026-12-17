@@ -256,6 +256,12 @@ func (s *Server) SSH() *sshd.Server { return s.ssh }
 // Handler serves the dashboard and the tunnels.
 func (s *Server) Handler() http.Handler { return s.web }
 
+// SetClock overrides the clock used by both store and web handlers (for tests).
+func (s *Server) SetClock(now func() time.Time) {
+	s.store.SetClock(now)
+	s.web.SetClock(now)
+}
+
 // Admin serves the admin API.
 func (s *Server) Admin() *admin.Handler { return s.admin }
 

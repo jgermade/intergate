@@ -141,7 +141,7 @@ func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request, name string
 	}
 
 	// The service behind the tunnel must never see intergate's cookies.
-	stripCookies(r, s.cookies.access, s.cookies.session, s.cookies.oauth, s.cookies.emailLogin, s.cookies.passkey)
+	stripCookies(r, s.cookies.access, s.cookies.session, s.cookies.oauth, s.cookies.emailLogin, s.cookies.passkey, s.cookies.stepUp, s.cookies.setup, s.cookies.setupOwner)
 	t.CountRequest()
 	ctx := tunnel.WithOrigin(r.Context(), r.RemoteAddr)
 	ctx = context.WithValue(ctx, proxyCtxKey{}, &proxyCtx{tunnel: t, start: time.Now()})
@@ -273,8 +273,17 @@ func (s *Server) handleTunnelAuthCallback(w http.ResponseWriter, r *http.Request
 		s.renderTunnelError(w, http.StatusUnauthorized, "Signed out", "Your session has ended. Please sign in again.")
 		return
 	}
-	exp := time.Now().Add(maxAccessTTL)
-	if sess.ExpiresAt.Before(exp) {
+	exp := s.now().Add(s.cfg.Auth.EffectiveSessionCookieTTL())
+	if maxAccessTTL < s.cfg.Auth.EffectiveSessionCookieTTL() {
+		exp = s.now().Add(maxAccessTTL)
+	}
+	if sess.IdleExpiresAt.Before(exp) {
+		exp = sess.IdleExpiresAt
+	}
+	if sess.AbsoluteExpiresAt.Before(exp) {
+		exp = sess.AbsoluteExpiresAt
+	}
+	if !sess.DeviceBound() && sess.ExpiresAt.Before(exp) {
 		exp = sess.ExpiresAt
 	}
 	s.setCookie(w, s.cookies.access, s.signer.signUntil("access", accessGrant{Host: name, SessionID: sess.ID}, exp), exp)
