@@ -186,6 +186,12 @@ var migrations = []string{
 	ALTER TABLE sessions ADD COLUMN dbsc_public_key BLOB;
 	ALTER TABLE sessions ADD COLUMN dbsc_alg TEXT NOT NULL DEFAULT '';
 	CREATE UNIQUE INDEX sessions_dbsc_id ON sessions(dbsc_id) WHERE dbsc_id IS NOT NULL;`,
+	// Short overlap window for the previous session token across asynchronous
+	// DBSC bind/refresh rotations so concurrent SPA requests do not clear the
+	// freshly rotated cookie.
+	`ALTER TABLE sessions ADD COLUMN prev_token_hash BLOB;
+	ALTER TABLE sessions ADD COLUMN prev_token_expires_at INTEGER NOT NULL DEFAULT 0;
+	CREATE INDEX sessions_prev_token ON sessions(prev_token_hash) WHERE prev_token_hash IS NOT NULL;`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {

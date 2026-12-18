@@ -122,7 +122,7 @@ func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request, name string
 	}
 
 	if access := t.Access(); access != store.AccessPublic {
-		user := s.tunnelVisitor(r, name)
+		user := s.tunnelVisitor(w, r, name)
 		if user == nil {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				s.renderTunnelError(w, http.StatusUnauthorized, "Sign in required",
@@ -185,7 +185,11 @@ func (s *Server) mayOpen(ctx context.Context, t *tunnel.Tunnel, access store.Acc
 }
 
 // tunnelVisitor returns the user behind a valid access cookie, or nil.
-func (s *Server) tunnelVisitor(r *http.Request, name string) *store.User {
+// Active tunnel traffic slides the session's inactivity deadline; for
+// non-DBSC sessions it also slides the short cookie and tunnel access
+// cookie (never past the absolute ceiling). DBSC-bound sessions keep their
+// short tunnel access cookie so the browser re-checks DBSC via /tunnel-auth.
+func (s *Server) tunnelVisitor(w http.ResponseWriter, r *http.Request, name string) *store.User {
 	c, err := r.Cookie(s.cookies.access)
 	if err != nil {
 		return nil
@@ -194,9 +198,28 @@ func (s *Server) tunnelVisitor(r *http.Request, name string) *store.User {
 	if s.signer.verify("access", c.Value, &g) != nil || g.Host != name {
 		return nil
 	}
-	_, user, err := s.store.SessionByID(r.Context(), g.SessionID)
+	sess, user, err := s.store.SessionByID(r.Context(), g.SessionID)
 	if err != nil || !s.cfg.UserAllowed(user.Email, user.Added, string(user.Role)) {
 		return nil
+	}
+	idleTTL := s.cfg.Auth.EffectiveSessionIdleTTL()
+	cookieTTL := s.cfg.Auth.EffectiveSessionCookieTTL()
+	now := s.now()
+	if !sess.DeviceBound() && sess.ExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.ExpiresAt.Sub(now) < cookieTTL/2 {
+		if newExp, updated, err := s.store.ExtendUnboundSession(r.Context(), sess.ID, cookieTTL, idleTTL); err != nil {
+			s.log.Warn("extend unbound tunnel session", "err", err)
+		} else if updated {
+			if maxAccessTTL < cookieTTL {
+				if lim := now.Add(maxAccessTTL); lim.Before(newExp) {
+					newExp = lim
+				}
+			}
+			s.setCookie(w, s.cookies.access, s.signer.signUntil("access", accessGrant{Host: name, SessionID: sess.ID}, newExp), newExp)
+		}
+	} else if sess.IdleExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.IdleExpiresAt.Sub(now) < idleTTL-time.Minute {
+		if err := s.store.TouchSessionIdle(r.Context(), sess.ID, idleTTL); err != nil {
+			s.log.Warn("touch tunnel session idle", "err", err)
+		}
 	}
 	return user
 }
@@ -264,7 +287,7 @@ func (s *Server) handleTunnelAuthCallback(w http.ResponseWriter, r *http.Request
 		s.renderTunnelError(w, http.StatusBadRequest, "Invalid link", "This sign-in link is invalid or has expired.")
 		return
 	}
-	if !s.nonces.use(h.Nonce, time.Now().Add(handoffTTL)) {
+	if !s.nonces.use(h.Nonce, s.now().Add(handoffTTL)) {
 		s.renderTunnelError(w, http.StatusBadRequest, "Invalid link", "This sign-in link was already used.")
 		return
 	}

@@ -381,15 +381,29 @@ func currentAuth(r *http.Request) *authInfo {
 
 func (s *Server) withSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if skipped := r.Header.Get("Secure-Session-Skipped"); skipped != "" {
+			s.log.Warn("dbsc refresh skipped by browser", "reason", skipped, "path", r.URL.Path, "ip", s.clientIP(r))
+		}
 		if c, err := r.Cookie(s.cookies.session); err == nil && c.Value != "" {
 			sess, user, err := s.store.SessionByToken(r.Context(), c.Value)
 			switch {
 			case err == nil && s.cfg.UserAllowed(user.Email, user.Added, string(user.Role)):
-				// Slide the inactivity deadline (never past absolute expiry,
-				// and never extending the short-lived cookie expiry).
 				idleTTL := s.cfg.Auth.EffectiveSessionIdleTTL()
+				cookieTTL := s.cfg.Auth.EffectiveSessionCookieTTL()
 				now := s.now()
-				if sess.IdleExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.IdleExpiresAt.Sub(now) < idleTTL-time.Minute {
+				// Active non-DBSC sessions slide their short cookie up to the
+				// idle and absolute ceilings so active users on browsers without
+				// DBSC are not logged out every 10 minutes. DBSC-bound sessions
+				// never slide their short cookie here; they must refresh via
+				// cryptographic proof at /auth/dbsc/refresh.
+				if !sess.DeviceBound() && !sess.PrevTokenUsed && sess.ExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.ExpiresAt.Sub(now) < cookieTTL/2 {
+					if newExp, updated, err := s.store.ExtendUnboundSession(r.Context(), sess.ID, cookieTTL, idleTTL); err != nil {
+						s.log.Warn("extend unbound session", "err", err)
+					} else if updated {
+						sess.ExpiresAt = newExp
+						s.setCookie(w, s.cookies.session, c.Value, newExp)
+					}
+				} else if sess.IdleExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.IdleExpiresAt.Sub(now) < idleTTL-time.Minute {
 					if err := s.store.TouchSessionIdle(r.Context(), sess.ID, idleTTL); err != nil {
 						s.log.Warn("touch session idle", "err", err)
 					}

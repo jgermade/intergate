@@ -247,11 +247,14 @@ func (h *harness) dbscRegister(c *http.Client, dev *dbscDevice, regHeader string
 				Type string `json:"type"`
 				Name string `json:"name"`
 			} `json:"credentials"`
+			AllowedRefreshInitiators []string `json:"allowed_refresh_initiators"`
 		}
 		if err := json.Unmarshal([]byte(body), &inst); err != nil {
 			h.t.Fatalf("decode instructions: %v\n%s", err, body)
 		}
-		if inst.SessionIdentifier == "" || inst.RefreshURL != "/auth/dbsc/refresh" || inst.Scope.IncludeSite || len(inst.Credentials) != 1 || inst.Credentials[0].Name != "intergate" {
+		if inst.SessionIdentifier == "" || inst.RefreshURL != "/auth/dbsc/refresh" || inst.Scope.IncludeSite ||
+			len(inst.Credentials) != 1 || inst.Credentials[0].Name != "intergate" ||
+			len(inst.AllowedRefreshInitiators) != 1 || inst.AllowedRefreshInitiators[0] != "*."+domain {
 			h.t.Fatalf("unexpected DBSC instructions: %s", body)
 		}
 		dbscID = inst.SessionIdentifier
@@ -301,6 +304,7 @@ func TestDBSCLifecycleAndRefresh(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b := h.browser(true)
 			loginResp := h.loginEmailRaw(b, "alice@example.com")
+			preBindToken := sessionCookie(b).Value
 
 			// Login sets a short-lived cookie with Max-Age <= 600s and advertises DBSC.
 			var foundCookie *http.Cookie
@@ -323,8 +327,35 @@ func TestDBSCLifecycleAndRefresh(t *testing.T) {
 				t.Fatalf("dbsc register: %d %s", resp.StatusCode, body)
 			}
 
-			// Advance past the 10-minute short cookie lifetime.
-			clk.Advance(11 * time.Minute)
+			// A concurrent in-flight SPA request carrying the pre-bind cookie
+			// succeeds during the brief overlap window and does NOT clear the
+			// freshly rotated DBSC cookie.
+			inFlight := h.browser(true)
+			u, _ := url.Parse("http://" + domain + "/")
+			inFlight.Jar.SetCookies(u, []*http.Cookie{{Name: "intergate", Value: preBindToken}})
+			if resp, body := send(t, inFlight, "GET", "/api/account", nil, ""); resp.StatusCode != http.StatusOK {
+				t.Fatalf("in-flight pre-bind request failed: %d %s", resp.StatusCode, body)
+			} else {
+				for _, ck := range resp.Cookies() {
+					if ck.Name == "intergate" && ck.MaxAge < 0 {
+						t.Fatalf("in-flight pre-bind request cleared session cookie")
+					}
+				}
+			}
+
+			// Active requests on a DBSC-bound session do NOT slide the short cookie.
+			clk.Advance(7 * time.Minute)
+			if resp, _ := send(t, b, "GET", "/api/account", nil, ""); resp.StatusCode != http.StatusOK {
+				t.Fatalf("bound session failed before 10m: %d", resp.StatusCode)
+			} else {
+				for _, ck := range resp.Cookies() {
+					if ck.Name == "intergate" {
+						t.Fatalf("DBSC-bound session slid cookie on regular GET: %+v", ck)
+					}
+				}
+			}
+			// Advance past the 10-minute short cookie lifetime (7m + 4m = 11m).
+			clk.Advance(4 * time.Minute)
 			if resp, _ := send(t, b, "GET", "/api/account", nil, ""); resp.StatusCode != http.StatusUnauthorized {
 				t.Fatalf("expired short cookie accepted: %d", resp.StatusCode)
 			}
@@ -345,6 +376,32 @@ func TestDBSCLifecycleAndRefresh(t *testing.T) {
 			// Dashboard works again with the refreshed short cookie.
 			if resp, body := send(t, b, "GET", "/api/account", nil, ""); resp.StatusCode != http.StatusOK {
 				t.Fatalf("after dbsc refresh: %d %s", resp.StatusCode, body)
+			}
+
+			// Proactive refresh at t=8m: Chrome caches the previous challenge
+			// per W3C DBSC §8.7 and presents it first; server rejects it with
+			// 403 + fresh challenge (no cookie issued), then accepts the proof
+			// signed over the fresh challenge while keeping the pre-refresh
+			// cookie alive for in-flight SPA calls during the 30s grace window.
+			preRefreshToken := sessionCookie(b).Value
+			clk.Advance(8 * time.Minute)
+			staleProof := dev.signProof(t, challenge, false, clk.Now())
+			resp, body = h.dbscRefreshWithProof(b, dbscID, staleProof)
+			freshChallenge := ""
+			if ch := resp.Header.Get("Secure-Session-Challenge"); ch != "" {
+				freshChallenge, _ = parseChallengeHeader(t, ch)
+			}
+			if resp.StatusCode != http.StatusForbidden || freshChallenge == "" || len(resp.Cookies()) > 0 {
+				t.Fatalf("stale cached challenge: status=%d ch=%q cookies=%v body=%s", resp.StatusCode, freshChallenge, resp.Cookies(), body)
+			}
+			resp, body = h.dbscRefreshWithProof(b, dbscID, dev.signProof(t, freshChallenge, false, clk.Now()))
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("2nd dbsc refresh after fresh challenge: %d %s", resp.StatusCode, body)
+			}
+			inFlight2 := h.browser(true)
+			inFlight2.Jar.SetCookies(u, []*http.Cookie{{Name: "intergate", Value: preRefreshToken}})
+			if resp, body := send(t, inFlight2, "GET", "/api/account", nil, ""); resp.StatusCode != http.StatusOK {
+				t.Fatalf("in-flight pre-refresh request failed: %d %s", resp.StatusCode, body)
 			}
 		})
 	}
@@ -386,7 +443,7 @@ func TestDBSCStolenCookieCannotRefreshAndRevokesSession(t *testing.T) {
 	attackerDev := newDBSCES256(t)
 	badProof := attackerDev.signProof(t, challenge, false, clk.Now())
 	resp, body = h.dbscRefreshWithProof(attacker, dbscID, badProof)
-	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, `"continue":false`) {
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(body, `"continue":false`) {
 		t.Fatalf("bad key refresh: %d %s", resp.StatusCode, body)
 	}
 
@@ -396,7 +453,7 @@ func TestDBSCStolenCookieCannotRefreshAndRevokesSession(t *testing.T) {
 		t.Fatal("session and DBSC key survived failed proof verification")
 	}
 	ch2, resp, body := h.dbscChallenge(victim, dbscID)
-	if resp.StatusCode != http.StatusForbidden || ch2 != "" || !strings.Contains(body, `"continue":false`) {
+	if resp.StatusCode != http.StatusUnauthorized || ch2 != "" || !strings.Contains(body, `"continue":false`) {
 		t.Fatalf("revoked session still issued challenge: %d ch=%q body=%s", resp.StatusCode, ch2, body)
 	}
 }
@@ -406,7 +463,9 @@ func TestDBSCChallengeReplayAndExpiryRejected(t *testing.T) {
 	clk := newTestClock()
 	h.srv.SetClock(clk.Now)
 
-	// Case 1: Expired challenge is rejected and revokes the session.
+	// Case 1: Expired challenge is rejected (no cookie issued); signing the
+	// replacement challenge succeeds with the real key, while repeated expired
+	// attempts revoke the session.
 	b1 := h.browser(true)
 	dev1 := newDBSCES256(t)
 	login1 := h.loginEmailRaw(b1, "alice@example.com")
@@ -416,15 +475,23 @@ func TestDBSCChallengeReplayAndExpiryRejected(t *testing.T) {
 	}
 	ch1, _, _ := h.dbscChallenge(b1, dbscID1)
 	clk.Advance(3 * time.Minute) // > 2m dbscChallengeTTL
+	for attempt := 1; attempt <= 3; attempt++ {
+		resp, body := h.dbscRefreshWithProof(b1, dbscID1, dev1.signProof(t, ch1, false, clk.Now()))
+		if resp.StatusCode != http.StatusForbidden || len(resp.Cookies()) > 0 || resp.Header.Get("Secure-Session-Challenge") == "" {
+			t.Fatalf("expired challenge attempt %d: status=%d cookies=%v ch=%q body=%s", attempt, resp.StatusCode, resp.Cookies(), resp.Header.Get("Secure-Session-Challenge"), body)
+		}
+	}
+	// Exceeding the stale-challenge retry bound revokes the session.
 	resp, body := h.dbscRefreshWithProof(b1, dbscID1, dev1.signProof(t, ch1, false, clk.Now()))
-	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, `"continue":false`) {
-		t.Fatalf("expired challenge accepted: %d %s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(body, `"continue":false`) {
+		t.Fatalf("repeated expired challenges not revoked: %d %s", resp.StatusCode, body)
 	}
 	if _, _, err := h.store.SessionByDBSCID(t.Context(), dbscID1); err == nil {
-		t.Fatal("session not revoked after expired challenge")
+		t.Fatal("session not revoked after repeated expired challenges")
 	}
 
-	// Case 2: Reused challenge is rejected and revokes the session.
+	// Case 2: Reused challenge is rejected (no cookie issued) and repeated
+	// replays revoke the session.
 	b2 := h.browser(true)
 	dev2 := newDBSCES256(t)
 	login2 := h.loginEmailRaw(b2, "alice@example.com")
@@ -437,16 +504,22 @@ func TestDBSCChallengeReplayAndExpiryRejected(t *testing.T) {
 	if resp, body := h.dbscRefreshWithProof(b2, dbscID2, proof2); resp.StatusCode != http.StatusOK {
 		t.Fatalf("first refresh failed: %d %s", resp.StatusCode, body)
 	}
-	// Replay the exact same proof / challenge.
+	// Replay the exact same proof / challenge: always rejected (no cookie).
+	for attempt := 1; attempt <= 3; attempt++ {
+		resp, body = h.dbscRefreshWithProof(b2, dbscID2, proof2)
+		if resp.StatusCode != http.StatusForbidden || len(resp.Cookies()) > 0 {
+			t.Fatalf("replayed challenge attempt %d accepted: %d cookies=%v %s", attempt, resp.StatusCode, resp.Cookies(), body)
+		}
+	}
 	resp, body = h.dbscRefreshWithProof(b2, dbscID2, proof2)
-	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, `"continue":false`) {
-		t.Fatalf("replayed challenge accepted: %d %s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(body, `"continue":false`) {
+		t.Fatalf("repeated replayed challenge not revoked: %d %s", resp.StatusCode, body)
 	}
 	if _, _, err := h.store.SessionByDBSCID(t.Context(), dbscID2); err == nil {
-		t.Fatal("session not revoked after replayed challenge")
+		t.Fatal("session not revoked after repeated replayed challenge")
 	}
 
-	// Case 3: Refresh proof containing an embedded jwk is rejected and revokes the session.
+	// Case 3: Refresh proof containing an embedded jwk is immediately rejected and revokes the session.
 	b3 := h.browser(true)
 	dev3 := newDBSCES256(t)
 	login3 := h.loginEmailRaw(b3, "alice@example.com")
@@ -456,7 +529,7 @@ func TestDBSCChallengeReplayAndExpiryRejected(t *testing.T) {
 	}
 	ch3, _, _ := h.dbscChallenge(b3, dbscID3)
 	resp, body = h.dbscRefreshWithProof(b3, dbscID3, dev3.signProof(t, ch3, true, clk.Now()))
-	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, `"continue":false`) {
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(body, `"continue":false`) {
 		t.Fatalf("refresh with embedded jwk accepted: %d %s", resp.StatusCode, body)
 	}
 	if _, _, err := h.store.SessionByDBSCID(t.Context(), dbscID3); err == nil {
@@ -469,16 +542,32 @@ func TestNonDBSCSessionAndAbsoluteIdleExpiration(t *testing.T) {
 	clk := newTestClock()
 	h.srv.SetClock(clk.Now)
 
-	// Browser without DBSC ignores Secure-Session-Registration and works
-	// normally until the short cookie expires (10m).
-	plain := h.browser(true)
-	h.loginEmailRaw(plain, "alice@example.com")
-	if resp, _ := send(t, plain, "GET", "/api/account", nil, ""); resp.StatusCode != http.StatusOK {
+	// Idle browser without DBSC ignores Secure-Session-Registration and expires
+	// after the short cookie TTL (10m) of inactivity.
+	idlePlain := h.browser(true)
+	h.loginEmailRaw(idlePlain, "alice@example.com")
+	if resp, _ := send(t, idlePlain, "GET", "/api/account", nil, ""); resp.StatusCode != http.StatusOK {
 		t.Fatalf("non-DBSC session failed within cookie TTL: %d", resp.StatusCode)
 	}
 	clk.Advance(11 * time.Minute)
-	if resp, _ := send(t, plain, "GET", "/api/account", nil, ""); resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("non-DBSC session survived short cookie expiry: %d", resp.StatusCode)
+	if resp, _ := send(t, idlePlain, "GET", "/api/account", nil, ""); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("idle non-DBSC session survived short cookie expiry: %d", resp.StatusCode)
+	}
+
+	// Active browser without DBSC slides its short cookie on activity so it is
+	// not logged out every 10 minutes, but still hard-expires at the 12h cap.
+	activePlain := h.browser(true)
+	h.loginEmailRaw(activePlain, "alice@example.com")
+	for step := 1; step <= 119; step++ {
+		clk.Advance(6 * time.Minute)
+		if resp, body := send(t, activePlain, "GET", "/api/account", nil, ""); resp.StatusCode != http.StatusOK {
+			t.Fatalf("active non-DBSC session ended early at step %d (%dm): %d %s", step, step*6, resp.StatusCode, body)
+		}
+	}
+	// Total elapsed: 11h54m; advance 7m past the 12h absolute ceiling.
+	clk.Advance(7 * time.Minute)
+	if resp, _ := send(t, activePlain, "GET", "/api/account", nil, ""); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("active non-DBSC session survived 12h absolute expiry: %d", resp.StatusCode)
 	}
 
 	// DBSC-bound session refreshes repeatedly up to the 12h absolute ceiling,
@@ -503,7 +592,7 @@ func TestNonDBSCSessionAndAbsoluteIdleExpiration(t *testing.T) {
 	// Total elapsed: 11h30m; advance 31m past the 12h absolute ceiling.
 	clk.Advance(31 * time.Minute)
 	ch, resp, body := h.dbscChallenge(b, dbscID)
-	if resp.StatusCode != http.StatusForbidden || ch != "" || !strings.Contains(body, `"continue":false`) {
+	if resp.StatusCode != http.StatusUnauthorized || ch != "" || !strings.Contains(body, `"continue":false`) {
 		t.Fatalf("session survived 12h absolute expiry: %d ch=%q body=%s", resp.StatusCode, ch, body)
 	}
 
@@ -717,6 +806,22 @@ func TestProtectedTunnelWithDBSCShortCookieAndStripping(t *testing.T) {
 	resp, _ = get(t, noFollow, tunnelURL.String())
 	if resp.StatusCode != http.StatusFound || !strings.Contains(resp.Header.Get("Location"), "/tunnel-auth") {
 		t.Fatalf("tunnel stayed accessible after dashboard logout: %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	// Active non-DBSC browser keeps tunnel access alive past 10m without re-login.
+	plain := h.browser(true)
+	h.loginEmailRaw(plain, "alice@example.com")
+	if resp, body := get(t, plain, tunnelURL.String()); resp.StatusCode != http.StatusOK || strings.Contains(body, "intergate") {
+		t.Fatalf("non-DBSC initial tunnel request: %d\n%s", resp.StatusCode, body)
+	}
+	noFollowPlain := h.browser(false)
+	noFollowPlain.Jar = plain.Jar
+	for step := 1; step <= 3; step++ {
+		clk.Advance(6 * time.Minute)
+		resp, body := get(t, noFollowPlain, tunnelURL.String())
+		if resp.StatusCode != http.StatusOK || strings.Contains(body, "intergate") {
+			t.Fatalf("active non-DBSC tunnel failed at step %d (%dm): %d loc=%q", step, step*6, resp.StatusCode, resp.Header.Get("Location"))
+		}
 	}
 
 	// Re-login revokes any previous session cookie.
