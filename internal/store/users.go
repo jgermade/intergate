@@ -426,12 +426,20 @@ func (s *Store) DeletePasskey(ctx context.Context, userID, id int64) error {
 
 // Session is a signed-in browser.
 type Session struct {
-	ID        string
-	UserID    int64
-	CSRFToken string
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	ID                string
+	UserID            int64
+	CSRFToken         string
+	CreatedAt         time.Time
+	ExpiresAt         time.Time // short-lived cookie expiry
+	IdleExpiresAt     time.Time // sliding inactivity expiry
+	AbsoluteExpiresAt time.Time // hard absolute expiry from sign-in
+	DBSCID            string    // DBSC session_identifier, empty if unbound
+	DBSCPublicKey     []byte    // JWK JSON of bound device key, nil if unbound
+	DBSCAlg           string    // JWS alg ("ES256" or "RS256")
 }
+
+// DeviceBound reports whether this session is bound to a DBSC device key.
+func (s *Session) DeviceBound() bool { return s.DBSCID != "" && len(s.DBSCPublicKey) > 0 }
 
 func randomToken(n int) string {
 	b := make([]byte, n)
@@ -444,22 +452,43 @@ func hashToken(token string) []byte {
 	return h[:]
 }
 
-// CreateSession starts a session and returns its secret cookie token. Only
-// a hash of the token is stored.
+func clampTime(t, limit time.Time) time.Time {
+	if t.After(limit) {
+		return limit
+	}
+	return t
+}
+
+// CreateSession starts a session with a single lifetime for cookie, idle
+// and absolute expiration. Only a hash of the token is stored.
 func (s *Store) CreateSession(ctx context.Context, userID int64, ttl time.Duration) (string, *Session, error) {
-	now := s.now()
+	return s.CreateSessionWithLimits(ctx, userID, ttl, ttl, ttl)
+}
+
+// CreateSessionWithLimits starts a session with a short-lived cookie TTL,
+// an inactivity TTL and an absolute maximum lifetime. Only a hash of the
+// token is stored.
+func (s *Store) CreateSessionWithLimits(ctx context.Context, userID int64, cookieTTL, idleTTL, maxTTL time.Duration) (string, *Session, error) {
+	now := s.now().Truncate(time.Second)
+	absExp := now.Add(maxTTL)
+	idleExp := clampTime(now.Add(idleTTL), absExp)
+	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
+
 	token := randomToken(32)
 	sess := &Session{
-		ID:        randomToken(16),
-		UserID:    userID,
-		CSRFToken: randomToken(32),
-		CreatedAt: now.Truncate(time.Second),
-		ExpiresAt: now.Add(ttl).Truncate(time.Second),
+		ID:                randomToken(16),
+		UserID:            userID,
+		CSRFToken:         randomToken(32),
+		CreatedAt:         now,
+		ExpiresAt:         cookieExp,
+		IdleExpiresAt:     idleExp,
+		AbsoluteExpiresAt: absExp,
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO sessions (id, token_hash, user_id, csrf_token, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		sess.ID, hashToken(token), userID, sess.CSRFToken, unix(sess.CreatedAt), unix(sess.ExpiresAt))
+		INSERT INTO sessions (id, token_hash, user_id, csrf_token, created_at, expires_at, idle_expires_at, absolute_expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, hashToken(token), userID, sess.CSRFToken,
+		unix(sess.CreatedAt), unix(sess.ExpiresAt), unix(sess.IdleExpiresAt), unix(sess.AbsoluteExpiresAt))
 	if err != nil {
 		return "", nil, err
 	}
@@ -471,47 +500,257 @@ func (s *Store) CreateSession(ctx context.Context, userID int64, ttl time.Durati
 
 const sessionUserQuery = `
 	SELECT s.id, s.user_id, s.csrf_token, s.created_at, s.expires_at,
+		s.idle_expires_at, s.absolute_expires_at, s.dbsc_id, s.dbsc_public_key, s.dbsc_alg,
 		u.id, u.email, u.name, u.avatar_url, u.webauthn_id, u.disabled, u.added, u.role,
 		u.max_subdomains, u.max_ports, u.port_ranges, u.can_invite, u.created_at, u.last_login_at
 	FROM sessions s JOIN users u ON u.id = s.user_id `
 
-func (s *Store) scanSessionUser(row scanner) (*Session, *User, error) {
+func (s *Store) scanSessionUserRaw(row scanner) (*Session, *User, error) {
 	var sess Session
 	var u User
-	var sCreated, sExpires, uCreated, uLogin int64
+	var sCreated, sExpires, sIdle, sAbs, uCreated, uLogin int64
+	var dbscID sql.NullString
 	var maxSub, maxPorts sql.NullInt64
 	if err := row.Scan(&sess.ID, &sess.UserID, &sess.CSRFToken, &sCreated, &sExpires,
+		&sIdle, &sAbs, &dbscID, &sess.DBSCPublicKey, &sess.DBSCAlg,
 		&u.ID, &u.Email, &u.Name, &u.AvatarURL, &u.WebAuthnID, &u.Disabled, &u.Added, &u.Role,
 		&maxSub, &maxPorts, &u.Limits.PortRanges, &u.CanInvite, &uCreated, &uLogin); err != nil {
 		return nil, nil, notFound(err)
 	}
 	u.Limits.Subdomains, u.Limits.Ports = intPtr(maxSub), intPtr(maxPorts)
 	sess.CreatedAt, sess.ExpiresAt = fromUnix(sCreated), fromUnix(sExpires)
-	u.CreatedAt, u.LastLoginAt = fromUnix(uCreated), fromUnix(uLogin)
-	if !s.now().Before(sess.ExpiresAt) || u.Disabled {
-		return nil, nil, ErrNotFound
+	if sIdle == 0 {
+		sess.IdleExpiresAt = sess.ExpiresAt
+	} else {
+		sess.IdleExpiresAt = fromUnix(sIdle)
 	}
+	if sAbs == 0 {
+		sess.AbsoluteExpiresAt = sess.ExpiresAt
+	} else {
+		sess.AbsoluteExpiresAt = fromUnix(sAbs)
+	}
+	if dbscID.Valid {
+		sess.DBSCID = dbscID.String
+	}
+	u.CreatedAt, u.LastLoginAt = fromUnix(uCreated), fromUnix(uLogin)
 	return &sess, &u, nil
 }
 
-// SessionByToken looks up a live session by its cookie token.
+// SessionByToken looks up a live session by its short-lived cookie token.
 func (s *Store) SessionByToken(ctx context.Context, token string) (*Session, *User, error) {
-	return s.scanSessionUser(s.db.QueryRowContext(ctx, sessionUserQuery+`WHERE s.token_hash = ?`, hashToken(token)))
+	sess, u, err := s.scanSessionUserRaw(s.db.QueryRowContext(ctx, sessionUserQuery+`WHERE s.token_hash = ?`, hashToken(token)))
+	if err != nil {
+		return nil, nil, err
+	}
+	now := s.now()
+	if !now.Before(sess.ExpiresAt) || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) || u.Disabled {
+		return nil, nil, ErrNotFound
+	}
+	return sess, u, nil
 }
 
-// SessionByID looks up a live session by its public ID.
+// SessionByID looks up a live session by its public ID (for tunnel access
+// cookies). Unbound sessions also enforce their short cookie expiration;
+// DBSC-bound sessions stay valid within their idle and absolute ceilings
+// while the tunnel's own short-lived access cookie is valid.
 func (s *Store) SessionByID(ctx context.Context, id string) (*Session, *User, error) {
-	return s.scanSessionUser(s.db.QueryRowContext(ctx, sessionUserQuery+`WHERE s.id = ?`, id))
+	sess, u, err := s.scanSessionUserRaw(s.db.QueryRowContext(ctx, sessionUserQuery+`WHERE s.id = ?`, id))
+	if err != nil {
+		return nil, nil, err
+	}
+	now := s.now()
+	if !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) || u.Disabled {
+		return nil, nil, ErrNotFound
+	}
+	if !sess.DeviceBound() && !now.Before(sess.ExpiresAt) {
+		return nil, nil, ErrNotFound
+	}
+	return sess, u, nil
 }
 
-// DeleteSession ends a session.
+// SessionByDBSCID looks up a DBSC-bound session by its DBSC session
+// identifier. It succeeds even after the short-lived cookie expired, as
+// long as the session is within its idle and absolute limits and the user
+// is enabled.
+func (s *Store) SessionByDBSCID(ctx context.Context, dbscID string) (*Session, *User, error) {
+	if dbscID == "" {
+		return nil, nil, ErrNotFound
+	}
+	sess, u, err := s.scanSessionUserRaw(s.db.QueryRowContext(ctx, sessionUserQuery+`WHERE s.dbsc_id = ?`, dbscID))
+	if err != nil {
+		return nil, nil, err
+	}
+	now := s.now()
+	if !sess.DeviceBound() || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) || u.Disabled {
+		return nil, nil, ErrNotFound
+	}
+	return sess, u, nil
+}
+
+// BindSessionDBSC binds a device public key to an existing unbound session,
+// rotates its cookie token with a fresh short TTL, and assigns a DBSC
+// session identifier.
+func (s *Store) BindSessionDBSC(ctx context.Context, id, alg string, pubKey []byte, cookieTTL, idleTTL time.Duration) (string, *Session, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer tx.Rollback()
+
+	sess, u, err := s.scanSessionUserRaw(tx.QueryRowContext(ctx, sessionUserQuery+`WHERE s.id = ?`, id))
+	if err != nil {
+		return "", nil, err
+	}
+	now := s.now().Truncate(time.Second)
+	if u.Disabled || !now.Before(sess.ExpiresAt) || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
+		return "", nil, ErrNotFound
+	}
+	if sess.DeviceBound() {
+		return "", nil, ErrConflict
+	}
+
+	newToken := randomToken(32)
+	dbscID := randomToken(16)
+	idleExp := clampTime(now.Add(idleTTL), sess.AbsoluteExpiresAt)
+	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET token_hash = ?, expires_at = ?, idle_expires_at = ?, dbsc_id = ?, dbsc_public_key = ?, dbsc_alg = ?
+		WHERE id = ? AND dbsc_public_key IS NULL`,
+		hashToken(newToken), unix(cookieExp), unix(idleExp), dbscID, pubKey, alg, id)
+	if err != nil {
+		return "", nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", nil, ErrConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return "", nil, err
+	}
+	sess.ExpiresAt = cookieExp
+	sess.IdleExpiresAt = idleExp
+	sess.DBSCID = dbscID
+	sess.DBSCPublicKey = append([]byte(nil), pubKey...)
+	sess.DBSCAlg = alg
+	return newToken, sess, nil
+}
+
+// RefreshSessionDBSC issues a fresh short-lived cookie token for a
+// DBSC-bound session after proof-of-possession verification, extending the
+// idle window up to the absolute expiration.
+func (s *Store) RefreshSessionDBSC(ctx context.Context, id string, cookieTTL, idleTTL time.Duration) (string, *Session, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer tx.Rollback()
+
+	sess, u, err := s.scanSessionUserRaw(tx.QueryRowContext(ctx, sessionUserQuery+`WHERE s.id = ?`, id))
+	if err != nil {
+		return "", nil, err
+	}
+	now := s.now().Truncate(time.Second)
+	if !sess.DeviceBound() || u.Disabled || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
+		return "", nil, ErrNotFound
+	}
+
+	newToken := randomToken(32)
+	idleExp := clampTime(now.Add(idleTTL), sess.AbsoluteExpiresAt)
+	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE sessions SET token_hash = ?, expires_at = ?, idle_expires_at = ?
+		WHERE id = ? AND dbsc_public_key IS NOT NULL`,
+		hashToken(newToken), unix(cookieExp), unix(idleExp), id)
+	if err != nil {
+		return "", nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", nil, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return "", nil, err
+	}
+	sess.ExpiresAt = cookieExp
+	sess.IdleExpiresAt = idleExp
+	return newToken, sess, nil
+}
+
+// RotateSession replaces a live session's ID, cookie token and CSRF token
+// (e.g. on privilege elevation / passkey step-up), preserving its absolute
+// expiration and any DBSC device binding.
+func (s *Store) RotateSession(ctx context.Context, oldID string, cookieTTL, idleTTL time.Duration) (string, *Session, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer tx.Rollback()
+
+	sess, u, err := s.scanSessionUserRaw(tx.QueryRowContext(ctx, sessionUserQuery+`WHERE s.id = ?`, oldID))
+	if err != nil {
+		return "", nil, err
+	}
+	now := s.now().Truncate(time.Second)
+	if u.Disabled || !now.Before(sess.ExpiresAt) || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
+		return "", nil, ErrNotFound
+	}
+
+	newID := randomToken(16)
+	newToken := randomToken(32)
+	newCSRF := randomToken(32)
+	idleExp := clampTime(now.Add(idleTTL), sess.AbsoluteExpiresAt)
+	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET id = ?, token_hash = ?, csrf_token = ?, expires_at = ?, idle_expires_at = ?
+		WHERE id = ?`,
+		newID, hashToken(newToken), newCSRF, unix(cookieExp), unix(idleExp), oldID)
+	if err != nil {
+		return "", nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", nil, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return "", nil, err
+	}
+	sess.ID = newID
+	sess.CSRFToken = newCSRF
+	sess.ExpiresAt = cookieExp
+	sess.IdleExpiresAt = idleExp
+	return newToken, sess, nil
+}
+
+// TouchSessionIdle slides a session's inactivity deadline up to its
+// absolute expiration, without extending its short-lived cookie expiry.
+func (s *Store) TouchSessionIdle(ctx context.Context, id string, idleTTL time.Duration) error {
+	now := s.now().Truncate(time.Second)
+	newIdle := unix(now.Add(idleTTL))
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE sessions
+		SET idle_expires_at = CASE WHEN ? < absolute_expires_at THEN ? ELSE absolute_expires_at END
+		WHERE id = ? AND idle_expires_at > ? AND absolute_expires_at > ?`,
+		newIdle, newIdle, id, unix(now), unix(now))
+	return err
+}
+
+// DeleteSession ends a session and removes any associated DBSC public key.
 func (s *Store) DeleteSession(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
 	return err
 }
 
-// DeleteExpiredSessions removes sessions past their expiry.
+// DeleteExpiredSessions removes sessions past their absolute or idle
+// expiry, and unbound sessions past their short cookie expiry.
 func (s *Store) DeleteExpiredSessions(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= ?`, unix(s.now()))
+	now := unix(s.now())
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM sessions
+		WHERE (absolute_expires_at > 0 AND absolute_expires_at <= ?)
+		   OR (idle_expires_at > 0 AND idle_expires_at <= ?)
+		   OR (dbsc_public_key IS NULL AND expires_at <= ?)`,
+		now, now, now)
 	return err
 }

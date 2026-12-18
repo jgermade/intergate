@@ -84,6 +84,109 @@ func TestUsersAndSessions(t *testing.T) {
 	}
 }
 
+func TestSessionDBSCAndLifecycle(t *testing.T) {
+	ctx := context.Background()
+	s := openTest(t)
+	now := time.Now().Truncate(time.Second)
+	s.SetClock(func() time.Time { return now })
+
+	u, err := s.CreateUser(ctx, "dbsc@x.com", "D")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unbound session expires after its short cookie TTL.
+	tok, sess, err := s.CreateSessionWithLimits(ctx, u.ID, 10*time.Minute, time.Hour, 12*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(11 * time.Minute)
+	if _, _, err := s.SessionByToken(ctx, tok); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unbound session survived cookie TTL: %v", err)
+	}
+	if _, _, err := s.SessionByID(ctx, sess.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unbound SessionByID survived cookie TTL: %v", err)
+	}
+
+	// DBSC-bound session refreshes past short cookie TTL, rotates ID on
+	// privilege elevation, and obeys idle & absolute ceilings.
+	tok, sess, err = s.CreateSessionWithLimits(ctx, u.ID, 10*time.Minute, time.Hour, 12*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := []byte(`{"kty":"EC","crv":"P-256","x":"AA","y":"BB"}`)
+	boundTok, bound, err := s.BindSessionDBSC(ctx, sess.ID, "ES256", pub, 10*time.Minute, time.Hour)
+	if err != nil || !bound.DeviceBound() || bound.DBSCID == "" {
+		t.Fatalf("BindSessionDBSC = %+v, %v", bound, err)
+	}
+	// Old cookie token is invalidated by binding rotation.
+	if _, _, err := s.SessionByToken(ctx, tok); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pre-bind token still valid: %v", err)
+	}
+	// Double binding is refused.
+	if _, _, err := s.BindSessionDBSC(ctx, sess.ID, "ES256", pub, 10*time.Minute, time.Hour); !errors.Is(err, ErrConflict) {
+		t.Fatalf("re-bind allowed: %v", err)
+	}
+
+	// RotateSession changes ID, token and CSRF while preserving DBSC key & absolute expiry.
+	rotTok, rotated, err := s.RotateSession(ctx, bound.ID, 10*time.Minute, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotated.ID == bound.ID || rotated.CSRFToken == bound.CSRFToken || rotTok == boundTok {
+		t.Fatalf("RotateSession did not rotate identifiers")
+	}
+	if rotated.DBSCID != bound.DBSCID || string(rotated.DBSCPublicKey) != string(pub) || !rotated.AbsoluteExpiresAt.Equal(bound.AbsoluteExpiresAt) {
+		t.Fatalf("RotateSession lost DBSC binding or absolute expiry: %+v", rotated)
+	}
+	if _, _, err := s.SessionByToken(ctx, boundTok); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old token survived rotation: %v", err)
+	}
+
+	// Past short cookie TTL, SessionByToken fails, but DeleteExpiredSessions
+	// keeps the live DBSC session so it can refresh via SessionByDBSCID.
+	now = now.Add(15 * time.Minute)
+	if _, _, err := s.SessionByToken(ctx, rotTok); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expired short cookie still valid: %v", err)
+	}
+	if err := s.DeleteExpiredSessions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	refTok, refreshed, err := s.RefreshSessionDBSC(ctx, rotated.ID, 10*time.Minute, time.Hour)
+	if err != nil {
+		t.Fatalf("RefreshSessionDBSC failed: %v", err)
+	}
+	if _, _, err := s.SessionByToken(ctx, refTok); err != nil {
+		t.Fatalf("refreshed token invalid: %v", err)
+	}
+
+	// Idle expiration ends the DBSC session even before the 12h absolute cap.
+	now = now.Add(61 * time.Minute)
+	if _, _, err := s.SessionByDBSCID(ctx, refreshed.DBSCID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("idle DBSC session still returned: %v", err)
+	}
+
+	// Revocation deletes the session and its associated public key.
+	_, sess2, err := s.CreateSessionWithLimits(ctx, u.ID, 10*time.Minute, time.Hour, 12*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, bound2, err := s.BindSessionDBSC(ctx, sess2.ID, "ES256", pub, 10*time.Minute, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteSession(ctx, bound2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.SessionByDBSCID(ctx, bound2.DBSCID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("revoked DBSC session/key still present: %v", err)
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE dbsc_id = ?`, bound2.DBSCID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("dbsc key row remained after DeleteSession: count=%d err=%v", count, err)
+	}
+}
+
 func TestLoginOAuthLinksByEmail(t *testing.T) {
 	ctx := context.Background()
 	s := openTest(t)

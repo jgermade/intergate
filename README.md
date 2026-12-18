@@ -651,27 +651,62 @@ auth:
   directory has it, as they have the SSH host key. Never sent back to the
   browser or the admin socket. It can come from an environment variable or
   a file instead (`intergate config`).
-- **Passkeys** require user verification. Tunnel subdomains may claim the same
-  WebAuthn RP ID as the dashboard, so assertions are only accepted from the
-  dashboard's exact origin; challenges are single use.
-- **Dashboard:** server-side sessions (only a hash of the token is stored),
-  `__Host-` cookies over HTTPS, CSRF tokens plus an `Origin` check on every
-  state change (tunnels are same-site with the dashboard, so SameSite cookies
-  alone are not enough), and a strict Content-Security-Policy: scripts only
-  from the dashboard itself or with the page's per-response nonce, never
-  `eval`, no inline styles, no connections to other hosts.
+- **Passkeys and step-up:** passkeys require user verification. Tunnel
+  subdomains may claim the same WebAuthn RP ID as the dashboard, so assertions
+  are only accepted from the dashboard's exact origin; challenges are single
+  use. Once an account has at least one passkey registered, sensitive actions
+  (adding or deleting passkeys, inviting guests or managing users, creating,
+  changing or deleting subdomains, SSH keys or ports, and changing SMTP or DNS
+  settings) require a recent (2 min), single-use, user-verified passkey
+  step-up assertion. Every passkey registration or step-up rotates the session
+  ID, cookie token and CSRF token.
+- **Dashboard and device-bound sessions (DBSC):** server-side sessions (only a
+  SHA-256 hash of the token is stored), `__Host-` cookies over HTTPS with
+  `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/` and `Max-Age`, CSRF tokens
+  plus an `Origin` check on every state change (tunnels are same-site with the
+  dashboard, so SameSite cookies alone are not enough), and a strict
+  Content-Security-Policy: scripts only from the dashboard itself or with the
+  page's per-response nonce, never `eval`, no inline styles, no connections to
+  other hosts.
+  - Sessions use a **short-lived cookie** (`auth.session_cookie_ttl`, 5–10 min,
+    default `10m`) plus an **inactivity timeout** (`auth.session_idle_ttl`,
+    default `1h`) and an **absolute ceiling** (`auth.session_max_ttl`, default
+    `12h`). Signing in again revokes any previous session cookie.
+  - On sign-in, intergate advertises **DBSC** (`Secure-Session-Registration`
+    with `ES256`/`RS256`, scoped to the dashboard origin with
+    `include_site: false`). Supporting browsers bind a non-exportable device
+    key at `/auth/dbsc/register` and renew the short cookie at
+    `/auth/dbsc/refresh` by signing single-use, expiring challenges
+    (`Secure-Session-Challenge` / `Secure-Session-Response`). A failed
+    verification (wrong key, replayed or expired challenge) immediately revokes
+    the session and deletes its stored public key; signing out or disabling the
+    account deletes the public key as well. Browsers without DBSC continue to
+    work with the short cookie lifetime and the idle/absolute ceilings.
+  - **What this protects — and what it does not:** copying a session cookie to
+    another machine cannot renew the session once the 5–10 min cookie expires,
+    and passkey step-up blocks sensitive changes even within that window. It
+    does **not** stop malware actively operating inside the same compromised
+    device/browser (which can request signatures locally), does not remove the
+    5–10 min residual window for read-only requests, only applies DBSC on
+    browsers that implement it (currently Chromium/Chrome and Edge with
+    hardware/OS key storage such as TPM or Secure Enclave; Firefox and Safari
+    fall back to the short cookie expiry), and cannot enforce passkey step-up
+    on accounts that have not registered a passkey yet.
 - **Protected tunnels:** the dashboard issues a short-lived, single-use,
-  host-bound token that the tunnel host exchanges for a host-only, HttpOnly
-  cookie tied to the dashboard session. Signing out revokes access to every
-  tunnel. intergate's cookies are stripped before requests reach the app.
-  Signed-in users who may not open a tunnel see it as offline. Who may open
-  a private one is checked on every request: its owner, and the accounts
-  they invited while they may invite, so removing someone or taking away
-  the right to invite takes effect at once. Only existing accounts that
+  host-bound token that the tunnel host exchanges for a short-lived (5–10 min,
+  capped by the session's idle and absolute ceilings) host-only, `HttpOnly`
+  cookie tied to the dashboard session. When it expires, the browser returns
+  to `/tunnel-auth` on the dashboard (triggering a transparent DBSC refresh
+  when bound). Signing out or failing DBSC verification revokes access to
+  every tunnel immediately. intergate's cookies are stripped before requests
+  reach the app. Signed-in users who may not open a tunnel see it as offline.
+  Who may open a private one is checked on every request: its owner, and the
+  accounts they invited while they may invite, so removing someone or taking
+  away the right to invite takes effect at once. Only existing accounts that
   may sign in can be invited; inviting never lets anyone sign in. Users may
   invite only once an administrator allows it in their options (admins and
-  owners always may), and those who may see the other users' emails and
-  names in the list they invite from.
+  owners always may), and those who may see the other users' emails and names
+  in the list they invite from.
 - **DNS providers:** their credentials can change your zone, so give them
   as little as the provider allows (Cloudflare: **Zone → DNS → Edit** on
   that zone only). Set from the dashboard, only owners change them, after

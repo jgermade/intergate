@@ -17,6 +17,14 @@ var errBadToken = errors.New("invalid or expired token")
 // MAC, so a token minted for one use cannot be replayed as another.
 type signer struct {
 	key []byte
+	now func() time.Time
+}
+
+func (s signer) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 type envelope struct {
@@ -33,7 +41,7 @@ func (s signer) mac(purpose, payload string) []byte {
 }
 
 func (s signer) sign(purpose string, v any, ttl time.Duration) string {
-	return s.signUntil(purpose, v, time.Now().Add(ttl))
+	return s.signUntil(purpose, v, s.currentTime().Add(ttl))
 }
 
 func (s signer) signUntil(purpose string, v any, exp time.Time) string {
@@ -60,7 +68,7 @@ func (s signer) verify(purpose, token string, v any) error {
 		return errBadToken
 	}
 	var env envelope
-	if err := json.Unmarshal(raw, &env); err != nil || time.Now().Unix() >= env.Exp {
+	if err := json.Unmarshal(raw, &env); err != nil || s.currentTime().Unix() >= env.Exp {
 		return errBadToken
 	}
 	if err := json.Unmarshal(env.Data, v); err != nil {

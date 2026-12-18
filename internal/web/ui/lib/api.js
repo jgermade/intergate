@@ -24,13 +24,8 @@ export const prefetch = path => {
   return response
 }
 
-export const api = async (method, path, body) => {
-  const early = method === "GET" && ahead.get(path)
-  if (early) {
-    ahead.delete(path)
-    if (early.until > Date.now()) return early.response
-  }
-  const headers = {}
+const send = async (method, path, body, extraHeaders) => {
+  const headers = { ...extraHeaders }
   if (body !== undefined) headers["Content-Type"] = "application/json"
   if (method !== "GET" && app.csrf) headers["X-CSRF-Token"] = app.csrf
   let response
@@ -44,6 +39,8 @@ export const api = async (method, path, body) => {
   } catch {
     throw new ApiError(0, { error: "intergate can't be reached. Check your connection and try again." })
   }
+  const rotatedCSRF = response.headers.get("X-CSRF-Token")
+  if (rotatedCSRF && app.user) app.csrf = rotatedCSRF
   if (response.status === 204) return null
   const data = await response.json().catch(() => null)
   if (response.status === 401 && app.user) {
@@ -52,6 +49,25 @@ export const api = async (method, path, body) => {
     app.user = null
     app.csrf = ""
   }
+  if (response.status === 403 && data?.step_up_required && !extraHeaders?.["X-Step-Up-Token"]) {
+    const { stepUp, problem } = await import("@ui/lib/passkeys.js")
+    let token
+    try {
+      token = await stepUp()
+    } catch (err) {
+      throw new ApiError(403, { error: problem(err) || "Passkey confirmation cancelled." })
+    }
+    return send(method, path, body, { ...extraHeaders, "X-Step-Up-Token": token })
+  }
   if (!response.ok) throw new ApiError(response.status, data)
   return data
+}
+
+export const api = async (method, path, body) => {
+  const early = method === "GET" && ahead.get(path)
+  if (early) {
+    ahead.delete(path)
+    if (early.until > Date.now()) return early.response
+  }
+  return send(method, path, body)
 }

@@ -50,6 +50,14 @@ func Open(path string) (*Store, error) {
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
+// SetClock overrides the clock used for timestamps and expiry checks (for tests).
+func (s *Store) SetClock(now func() time.Time) {
+	if now == nil {
+		now = time.Now
+	}
+	s.now = now
+}
+
 var migrations = []string{
 	`CREATE TABLE users (
 		id            INTEGER PRIMARY KEY,
@@ -170,6 +178,14 @@ var migrations = []string{
 	// to tell passkeys apart: "Chrome on macOS".
 	`ALTER TABLE passkeys ADD COLUMN added_from TEXT NOT NULL DEFAULT '';
 	ALTER TABLE passkeys ADD COLUMN used_from TEXT NOT NULL DEFAULT '';`,
+	// Short-lived session cookies with idle and absolute expirations, plus
+	// optional DBSC device-bound public keys (deleted with the session row).
+	`ALTER TABLE sessions ADD COLUMN idle_expires_at INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE sessions ADD COLUMN absolute_expires_at INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE sessions ADD COLUMN dbsc_id TEXT;
+	ALTER TABLE sessions ADD COLUMN dbsc_public_key BLOB;
+	ALTER TABLE sessions ADD COLUMN dbsc_alg TEXT NOT NULL DEFAULT '';
+	CREATE UNIQUE INDEX sessions_dbsc_id ON sessions(dbsc_id) WHERE dbsc_id IS NOT NULL;`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {

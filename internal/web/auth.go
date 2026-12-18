@@ -61,8 +61,26 @@ func (s *Server) provider(id string) provider {
 	return nil
 }
 
-// startSession signs user in on this browser. It returns a message for
-// the user when they may not sign in.
+// revokeSession deletes sess from the store (removing any associated DBSC
+// public key) and forgets any in-memory challenges or step-up grants tied
+// to it.
+func (s *Server) revokeSession(ctx context.Context, sess *store.Session) {
+	if sess == nil {
+		return
+	}
+	if err := s.store.DeleteSession(ctx, sess.ID); err != nil {
+		s.log.Error("delete session", "err", err)
+	}
+	s.dbsc.revoke("reg", sess.ID)
+	if sess.DBSCID != "" {
+		s.dbsc.revoke("ref", sess.DBSCID)
+	}
+	s.stepUp.revokeSession(sess.ID)
+}
+
+// startSession signs user in on this browser. It revokes any previous
+// session cookie carried by the request, issues a short-lived cookie with
+// idle and absolute ceilings, and advertises DBSC registration.
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, user *store.User, method string) (string, bool) {
 	if user.Disabled {
 		return "Your account has been disabled by an administrator.", false
@@ -71,12 +89,22 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, user *stor
 		s.log.Info("sign-in denied", "method", method, "email", user.Email)
 		return fmt.Sprintf("The account %s is not allowed to use this intergate.", user.Email), false
 	}
-	token, sess, err := s.store.CreateSession(r.Context(), user.ID, s.cfg.Auth.SessionTTL)
+	if prev := currentAuth(r); prev != nil {
+		s.revokeSession(r.Context(), prev.Session)
+	}
+	token, sess, err := s.store.CreateSessionWithLimits(
+		r.Context(),
+		user.ID,
+		s.cfg.Auth.EffectiveSessionCookieTTL(),
+		s.cfg.Auth.EffectiveSessionIdleTTL(),
+		s.cfg.Auth.EffectiveSessionMaxTTL(),
+	)
 	if err != nil {
 		s.log.Error("create session", "err", err)
 		return msgInternal, false
 	}
 	s.log.Info("signed in", "method", method, "email", user.Email, "user_id", user.ID, "ip", s.clientIP(r))
+	w.Header().Set("Secure-Session-Registration", s.dbscRegistrationHeader(sess))
 	s.setCookie(w, s.cookies.session, token, sess.ExpiresAt)
 	return "", true
 }
@@ -115,7 +143,7 @@ func (s *Server) handleOAuthLogin(w http.ResponseWriter, r *http.Request) {
 		s.pageError(w, r, http.StatusBadGateway, p.Name()+" is not reachable right now. Please try again later.")
 		return
 	}
-	s.setCookie(w, s.cookies.oauth, s.signer.sign("oauth", flow, oauthFlowTTL), time.Now().Add(oauthFlowTTL))
+	s.setCookie(w, s.cookies.oauth, s.signer.sign("oauth", flow, oauthFlowTTL), s.now().Add(oauthFlowTTL))
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
@@ -175,9 +203,7 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.DeleteSession(r.Context(), currentAuth(r).Session.ID); err != nil {
-		s.log.Error("delete session", "err", err)
-	}
+	s.revokeSession(r.Context(), currentAuth(r).Session)
 	s.clearCookie(w, s.cookies.session)
 	w.WriteHeader(http.StatusNoContent)
 }

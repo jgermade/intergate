@@ -226,7 +226,7 @@ func (s *Server) handleSetupOwner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.codes.add(flow.ID, code, ttl)
-	s.setCookie(w, s.cookies.setupOwner, s.signer.sign("setup-owner", flow, ttl), time.Now().Add(ttl))
+	s.setCookie(w, s.cookies.setupOwner, s.signer.sign("setup-owner", flow, ttl), s.now().Add(ttl))
 	writeJSON(w, http.StatusOK, map[string]string{"email": email})
 }
 
