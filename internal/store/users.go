@@ -436,7 +436,15 @@ type Session struct {
 	DBSCID            string    // DBSC session_identifier, empty if unbound
 	DBSCPublicKey     []byte    // JWK JSON of bound device key, nil if unbound
 	DBSCAlg           string    // JWS alg ("ES256" or "RS256")
+	// PrevTokenUsed is true when SessionByToken matched the short overlap
+	// window for a just-rotated DBSC token rather than the current token.
+	PrevTokenUsed bool
 }
+
+// dbscRotationGrace is how long the previous cookie token remains accepted
+// after a background DBSC bind or refresh so concurrent in-flight browser
+// requests do not trigger spurious 401s or clear the freshly issued cookie.
+const dbscRotationGrace = 30 * time.Second
 
 // DeviceBound reports whether this session is bound to a DBSC device key.
 func (s *Session) DeviceBound() bool { return s.DBSCID != "" && len(s.DBSCPublicKey) > 0 }
@@ -536,16 +544,30 @@ func (s *Store) scanSessionUserRaw(row scanner) (*Session, *User, error) {
 	return &sess, &u, nil
 }
 
-// SessionByToken looks up a live session by its short-lived cookie token.
+// SessionByToken looks up a live session by its short-lived cookie token,
+// also accepting the previous token during the brief DBSC rotation grace
+// window so in-flight requests are not rejected mid-rotation.
 func (s *Store) SessionByToken(ctx context.Context, token string) (*Session, *User, error) {
-	sess, u, err := s.scanSessionUserRaw(s.db.QueryRowContext(ctx, sessionUserQuery+`WHERE s.token_hash = ?`, hashToken(token)))
+	h := hashToken(token)
+	now := s.now()
+	sess, u, err := s.scanSessionUserRaw(s.db.QueryRowContext(ctx, sessionUserQuery+`WHERE s.token_hash = ?`, h))
+	if err == nil {
+		if !now.Before(sess.ExpiresAt) || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) || u.Disabled {
+			return nil, nil, ErrNotFound
+		}
+		return sess, u, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return nil, nil, err
+	}
+	sess, u, err = s.scanSessionUserRaw(s.db.QueryRowContext(ctx, sessionUserQuery+`WHERE s.prev_token_hash = ? AND s.prev_token_expires_at > ?`, h, unix(now)))
 	if err != nil {
 		return nil, nil, err
 	}
-	now := s.now()
-	if !now.Before(sess.ExpiresAt) || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) || u.Disabled {
+	if !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) || u.Disabled {
 		return nil, nil, ErrNotFound
 	}
+	sess.PrevTokenUsed = true
 	return sess, u, nil
 }
 
@@ -589,7 +611,9 @@ func (s *Store) SessionByDBSCID(ctx context.Context, dbscID string) (*Session, *
 
 // BindSessionDBSC binds a device public key to an existing unbound session,
 // rotates its cookie token with a fresh short TTL, and assigns a DBSC
-// session identifier.
+// session identifier. The previous token stays valid for dbscRotationGrace
+// (never past its original expiry) so requests already in flight right
+// after login do not fail with 401.
 func (s *Store) BindSessionDBSC(ctx context.Context, id, alg string, pubKey []byte, cookieTTL, idleTTL time.Duration) (string, *Session, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -613,12 +637,14 @@ func (s *Store) BindSessionDBSC(ctx context.Context, id, alg string, pubKey []by
 	dbscID := randomToken(16)
 	idleExp := clampTime(now.Add(idleTTL), sess.AbsoluteExpiresAt)
 	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
+	prevExp := clampTime(now.Add(dbscRotationGrace), clampTime(sess.ExpiresAt, idleExp))
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE sessions
-		SET token_hash = ?, expires_at = ?, idle_expires_at = ?, dbsc_id = ?, dbsc_public_key = ?, dbsc_alg = ?
+		SET prev_token_hash = token_hash, prev_token_expires_at = ?,
+		    token_hash = ?, expires_at = ?, idle_expires_at = ?, dbsc_id = ?, dbsc_public_key = ?, dbsc_alg = ?
 		WHERE id = ? AND dbsc_public_key IS NULL`,
-		hashToken(newToken), unix(cookieExp), unix(idleExp), dbscID, pubKey, alg, id)
+		unix(prevExp), hashToken(newToken), unix(cookieExp), unix(idleExp), dbscID, pubKey, alg, id)
 	if err != nil {
 		return "", nil, err
 	}
@@ -638,7 +664,9 @@ func (s *Store) BindSessionDBSC(ctx context.Context, id, alg string, pubKey []by
 
 // RefreshSessionDBSC issues a fresh short-lived cookie token for a
 // DBSC-bound session after proof-of-possession verification, extending the
-// idle window up to the absolute expiration.
+// idle window up to the absolute expiration. When refreshing proactively
+// (before the previous cookie expired), the previous token remains valid
+// for dbscRotationGrace so concurrent in-flight requests are not disrupted.
 func (s *Store) RefreshSessionDBSC(ctx context.Context, id string, cookieTTL, idleTTL time.Duration) (string, *Session, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -659,10 +687,23 @@ func (s *Store) RefreshSessionDBSC(ctx context.Context, id string, cookieTTL, id
 	idleExp := clampTime(now.Add(idleTTL), sess.AbsoluteExpiresAt)
 	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
 
-	res, err := tx.ExecContext(ctx, `
-		UPDATE sessions SET token_hash = ?, expires_at = ?, idle_expires_at = ?
-		WHERE id = ? AND dbsc_public_key IS NOT NULL`,
-		hashToken(newToken), unix(cookieExp), unix(idleExp), id)
+	var res sql.Result
+	if now.Before(sess.ExpiresAt) {
+		prevExp := clampTime(now.Add(dbscRotationGrace), clampTime(sess.ExpiresAt, idleExp))
+		res, err = tx.ExecContext(ctx, `
+			UPDATE sessions
+			SET prev_token_hash = token_hash, prev_token_expires_at = ?,
+			    token_hash = ?, expires_at = ?, idle_expires_at = ?
+			WHERE id = ? AND dbsc_public_key IS NOT NULL`,
+			unix(prevExp), hashToken(newToken), unix(cookieExp), unix(idleExp), id)
+	} else {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE sessions
+			SET prev_token_hash = NULL, prev_token_expires_at = 0,
+			    token_hash = ?, expires_at = ?, idle_expires_at = ?
+			WHERE id = ? AND dbsc_public_key IS NOT NULL`,
+			hashToken(newToken), unix(cookieExp), unix(idleExp), id)
+	}
 	if err != nil {
 		return "", nil, err
 	}
@@ -679,7 +720,8 @@ func (s *Store) RefreshSessionDBSC(ctx context.Context, id string, cookieTTL, id
 
 // RotateSession replaces a live session's ID, cookie token and CSRF token
 // (e.g. on privilege elevation / passkey step-up), preserving its absolute
-// expiration and any DBSC device binding.
+// expiration and any DBSC device binding. Any previous-token overlap is
+// cleared immediately on privilege elevation.
 func (s *Store) RotateSession(ctx context.Context, oldID string, cookieTTL, idleTTL time.Duration) (string, *Session, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -704,7 +746,8 @@ func (s *Store) RotateSession(ctx context.Context, oldID string, cookieTTL, idle
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE sessions
-		SET id = ?, token_hash = ?, csrf_token = ?, expires_at = ?, idle_expires_at = ?
+		SET id = ?, token_hash = ?, prev_token_hash = NULL, prev_token_expires_at = 0,
+		    csrf_token = ?, expires_at = ?, idle_expires_at = ?
 		WHERE id = ?`,
 		newID, hashToken(newToken), newCSRF, unix(cookieExp), unix(idleExp), oldID)
 	if err != nil {
@@ -721,6 +764,39 @@ func (s *Store) RotateSession(ctx context.Context, oldID string, cookieTTL, idle
 	sess.ExpiresAt = cookieExp
 	sess.IdleExpiresAt = idleExp
 	return newToken, sess, nil
+}
+
+// ExtendUnboundSession slides both the short-lived cookie expiry and the
+// inactivity deadline of an active non-DBSC session (never past its
+// absolute expiration). DBSC-bound sessions are never modified here; they
+// only extend their short cookie via cryptographic proof in RefreshSessionDBSC.
+func (s *Store) ExtendUnboundSession(ctx context.Context, id string, cookieTTL, idleTTL time.Duration) (time.Time, bool, error) {
+	now := s.now().Truncate(time.Second)
+	nowU := unix(now)
+	newIdle := unix(now.Add(idleTTL))
+	newCookie := unix(now.Add(cookieTTL))
+	var outExp int64
+	err := s.db.QueryRowContext(ctx, `
+		UPDATE sessions
+		SET idle_expires_at = CASE WHEN ? < absolute_expires_at THEN ? ELSE absolute_expires_at END,
+		    expires_at = CASE
+		        WHEN ? < (CASE WHEN ? < absolute_expires_at THEN ? ELSE absolute_expires_at END) THEN ?
+		        ELSE (CASE WHEN ? < absolute_expires_at THEN ? ELSE absolute_expires_at END)
+		    END
+		WHERE id = ? AND dbsc_public_key IS NULL
+		  AND expires_at > ? AND idle_expires_at > ? AND absolute_expires_at > ?
+		RETURNING expires_at`,
+		newIdle, newIdle,
+		newCookie, newIdle, newIdle, newCookie, newIdle, newIdle,
+		id, nowU, nowU, nowU,
+	).Scan(&outExp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return fromUnix(outExp), true, nil
 }
 
 // TouchSessionIdle slides a session's inactivity deadline up to its

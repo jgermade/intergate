@@ -674,32 +674,38 @@ auth:
     `12h`). Signing in again revokes any previous session cookie.
   - On sign-in, intergate advertises **DBSC** (`Secure-Session-Registration`
     with `ES256`/`RS256`, scoped to the dashboard origin with
-    `include_site: false`). Supporting browsers bind a non-exportable device
-    key at `/auth/dbsc/register` and renew the short cookie at
-    `/auth/dbsc/refresh` by signing single-use, expiring challenges
-    (`Secure-Session-Challenge` / `Secure-Session-Response`). A failed
-    verification (wrong key, replayed or expired challenge) immediately revokes
-    the session and deletes its stored public key; signing out or disabling the
-    account deletes the public key as well. Browsers without DBSC continue to
-    work with the short cookie lifetime and the idle/absolute ceilings.
-  - **What this protects — and what it does not:** copying a session cookie to
-    another machine cannot renew the session once the 5–10 min cookie expires,
-    and passkey step-up blocks sensitive changes even within that window. It
-    does **not** stop malware actively operating inside the same compromised
-    device/browser (which can request signatures locally), does not remove the
-    5–10 min residual window for read-only requests, only applies DBSC on
-    browsers that implement it (currently Chromium/Chrome and Edge with
-    hardware/OS key storage such as TPM or Secure Enclave; Firefox and Safari
-    fall back to the short cookie expiry), and cannot enforce passkey step-up
-    on accounts that have not registered a passkey yet.
+    `include_site: false` and `allowed_refresh_initiators: ["*.<domain>"]`).
+    Supporting browsers bind a non-exportable device key at
+    `/auth/dbsc/register` and renew the short cookie at `/auth/dbsc/refresh` by
+    signing single-use, expiring challenges (`Secure-Session-Challenge` /
+    `Secure-Session-Response`), with a 30 s token-overlap grace window for
+    concurrent requests during rotation. A cryptographic verification failure
+    (wrong key, malformed proof, embedded JWK on refresh, or repeated stale
+    challenges) immediately revokes the session and deletes its stored public
+    key; signing out or disabling the account deletes the public key as well.
+    Browsers without DBSC slide the short cookie while active (so active users
+    are not signed out every 10 minutes), expire after `session_cookie_ttl` of
+    inactivity, and still enforce the `session_max_ttl` absolute ceiling.
+  - **What this protects — and what it does not:** copying a DBSC-bound session
+    cookie to another machine cannot renew the session once the 5–10 min cookie
+    expires, and passkey step-up blocks sensitive changes even within that
+    window. It does **not** stop malware actively operating inside the same
+    compromised device/browser (which can request signatures locally), does not
+    remove the 5–10 min residual window for read-only requests, only applies
+    cryptographic device binding on browsers that implement DBSC (currently
+    Chromium/Chrome and Edge with hardware/OS key storage such as TPM or Secure
+    Enclave; Firefox and Safari fall back to the sliding short cookie with
+    absolute expiry), and cannot enforce passkey step-up on accounts that have
+    not registered a passkey yet.
 - **Protected tunnels:** the dashboard issues a short-lived, single-use,
   host-bound token that the tunnel host exchanges for a short-lived (5–10 min,
   capped by the session's idle and absolute ceilings) host-only, `HttpOnly`
-  cookie tied to the dashboard session. When it expires, the browser returns
-  to `/tunnel-auth` on the dashboard (triggering a transparent DBSC refresh
-  when bound). Signing out or failing DBSC verification revokes access to
-  every tunnel immediately. intergate's cookies are stripped before requests
-  reach the app. Signed-in users who may not open a tunnel see it as offline.
+  cookie tied to the dashboard session. For DBSC-bound sessions, when it
+  expires the browser returns to `/tunnel-auth` on the dashboard (triggering a
+  transparent DBSC refresh); for non-DBSC sessions, active tunnel traffic
+  slides the access cookie up to the absolute ceiling. Signing out or failing
+  DBSC verification revokes access to every tunnel immediately. intergate's
+  cookies are stripped before requests reach the app. Signed-in users who may not open a tunnel see it as offline.
   Who may open a private one is checked on every request: its owner, and the
   accounts they invited while they may invite, so removing someone or taking
   away the right to invite takes effect at once. Only existing accounts that

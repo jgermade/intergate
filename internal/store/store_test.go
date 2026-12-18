@@ -95,20 +95,31 @@ func TestSessionDBSCAndLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Unbound session expires after its short cookie TTL.
+	// Unbound session extends on activity up to its absolute ceiling and
+	// expires after its short cookie TTL when idle.
 	tok, sess, err := s.CreateSessionWithLimits(ctx, u.ID, 10*time.Minute, time.Hour, 12*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	now = now.Add(11 * time.Minute)
+	now = now.Add(6 * time.Minute)
+	newExp, updated, err := s.ExtendUnboundSession(ctx, sess.ID, 10*time.Minute, time.Hour)
+	if err != nil || !updated || !newExp.Equal(now.Add(10*time.Minute)) {
+		t.Fatalf("ExtendUnboundSession = %v, %v, %v", newExp, updated, err)
+	}
+	now = now.Add(6 * time.Minute) // 12m total from login, still live because active
+	if _, _, err := s.SessionByToken(ctx, tok); err != nil {
+		t.Fatalf("active unbound session expired early: %v", err)
+	}
+	now = now.Add(11 * time.Minute) // idle past 10m short cookie TTL
 	if _, _, err := s.SessionByToken(ctx, tok); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("unbound session survived cookie TTL: %v", err)
+		t.Fatalf("idle unbound session survived cookie TTL: %v", err)
 	}
 	if _, _, err := s.SessionByID(ctx, sess.ID); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("unbound SessionByID survived cookie TTL: %v", err)
+		t.Fatalf("idle unbound SessionByID survived cookie TTL: %v", err)
 	}
 
-	// DBSC-bound session refreshes past short cookie TTL, rotates ID on
+	// DBSC-bound session refreshes past short cookie TTL, tolerates the
+	// previous token during the brief rotation grace window, rotates ID on
 	// privilege elevation, and obeys idle & absolute ceilings.
 	tok, sess, err = s.CreateSessionWithLimits(ctx, u.ID, 10*time.Minute, time.Hour, 12*time.Hour)
 	if err != nil {
@@ -119,9 +130,17 @@ func TestSessionDBSCAndLifecycle(t *testing.T) {
 	if err != nil || !bound.DeviceBound() || bound.DBSCID == "" {
 		t.Fatalf("BindSessionDBSC = %+v, %v", bound, err)
 	}
-	// Old cookie token is invalidated by binding rotation.
+	// Pre-bind token stays valid during the brief 30s overlap window, then expires.
+	if prevSess, _, err := s.SessionByToken(ctx, tok); err != nil || !prevSess.PrevTokenUsed {
+		t.Fatalf("pre-bind token during grace window: sess=%+v err=%v", prevSess, err)
+	}
+	now = now.Add(31 * time.Second)
 	if _, _, err := s.SessionByToken(ctx, tok); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("pre-bind token still valid: %v", err)
+		t.Fatalf("pre-bind token survived grace window: %v", err)
+	}
+	// ExtendUnboundSession never extends a DBSC-bound session.
+	if _, updated, err := s.ExtendUnboundSession(ctx, bound.ID, 10*time.Minute, time.Hour); err != nil || updated {
+		t.Fatalf("ExtendUnboundSession modified bound session: updated=%v err=%v", updated, err)
 	}
 	// Double binding is refused.
 	if _, _, err := s.BindSessionDBSC(ctx, sess.ID, "ES256", pub, 10*time.Minute, time.Hour); !errors.Is(err, ErrConflict) {
@@ -139,14 +158,30 @@ func TestSessionDBSCAndLifecycle(t *testing.T) {
 	if rotated.DBSCID != bound.DBSCID || string(rotated.DBSCPublicKey) != string(pub) || !rotated.AbsoluteExpiresAt.Equal(bound.AbsoluteExpiresAt) {
 		t.Fatalf("RotateSession lost DBSC binding or absolute expiry: %+v", rotated)
 	}
+	// Privilege elevation clears any overlap immediately.
 	if _, _, err := s.SessionByToken(ctx, boundTok); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("old token survived rotation: %v", err)
 	}
 
-	// Past short cookie TTL, SessionByToken fails, but DeleteExpiredSessions
-	// keeps the live DBSC session so it can refresh via SessionByDBSCID.
-	now = now.Add(15 * time.Minute)
+	// Proactive DBSC refresh keeps previous token alive for the 30s grace window.
+	now = now.Add(8 * time.Minute)
+	proTok, _, err := s.RefreshSessionDBSC(ctx, rotated.ID, 10*time.Minute, time.Hour)
+	if err != nil {
+		t.Fatalf("proactive RefreshSessionDBSC failed: %v", err)
+	}
+	if prevSess, _, err := s.SessionByToken(ctx, rotTok); err != nil || !prevSess.PrevTokenUsed {
+		t.Fatalf("pre-refresh token during grace window: sess=%+v err=%v", prevSess, err)
+	}
+	now = now.Add(31 * time.Second)
 	if _, _, err := s.SessionByToken(ctx, rotTok); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pre-refresh token survived grace window: %v", err)
+	}
+
+	// Past short cookie TTL, SessionByToken fails, but DeleteExpiredSessions
+	// keeps the live DBSC session so it can refresh via SessionByDBSCID, and
+	// the expired token is NOT revived in the grace window.
+	now = now.Add(15 * time.Minute)
+	if _, _, err := s.SessionByToken(ctx, proTok); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expired short cookie still valid: %v", err)
 	}
 	if err := s.DeleteExpiredSessions(ctx); err != nil {
@@ -155,6 +190,9 @@ func TestSessionDBSCAndLifecycle(t *testing.T) {
 	refTok, refreshed, err := s.RefreshSessionDBSC(ctx, rotated.ID, 10*time.Minute, time.Hour)
 	if err != nil {
 		t.Fatalf("RefreshSessionDBSC failed: %v", err)
+	}
+	if _, _, err := s.SessionByToken(ctx, proTok); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("already-expired token revived by reactive refresh: %v", err)
 	}
 	if _, _, err := s.SessionByToken(ctx, refTok); err != nil {
 		t.Fatalf("refreshed token invalid: %v", err)

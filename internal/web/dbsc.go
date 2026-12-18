@@ -23,13 +23,23 @@ const (
 
 	dbscChallengeTTL = 2 * time.Minute
 	dbscClockSkew    = 5 * time.Minute
+	// dbscMaxChallengeRetries bounds consecutive stale/expired-challenge
+	// proofs signed by the valid device key before revoking the session.
+	// Real browsers only need 1 retry after receiving a fresh 403 challenge.
+	dbscMaxChallengeRetries = 3
 )
+
+// errDBSCChallenge is returned by verifyDBSCProof ONLY after the JWS
+// signature has been cryptographically verified against the stored key,
+// when the signed challenge (jti) is expired or already consumed.
+var errDBSCChallenge = errors.New("invalid or expired challenge")
 
 // dbscStore holds short-lived, single-use DBSC challenges in memory.
 type dbscStore struct {
-	mu         sync.Mutex
-	challenges map[string]dbscChallenge // nonce -> challenge
-	byTarget   map[string]string        // "kind:target" -> active nonce
+	mu           sync.Mutex
+	challenges   map[string]dbscChallenge // nonce -> challenge
+	byTarget     map[string]string        // "kind:target" -> active nonce
+	staleRetries map[string]int           // dbscID -> consecutive stale-challenge attempts
 }
 
 type dbscChallenge struct {
@@ -40,8 +50,9 @@ type dbscChallenge struct {
 
 func newDBSCStore() *dbscStore {
 	return &dbscStore{
-		challenges: map[string]dbscChallenge{},
-		byTarget:   map[string]string{},
+		challenges:   map[string]dbscChallenge{},
+		byTarget:     map[string]string{},
+		staleRetries: map[string]int{},
 	}
 }
 
@@ -89,7 +100,24 @@ func (d *dbscStore) consume(kind, target, nonce string, now time.Time) bool {
 	if d.byTarget[key] == nonce {
 		delete(d.byTarget, key)
 	}
-	return ch.kind == kind && ch.target == target && now.Before(ch.expires)
+	if ch.kind == kind && ch.target == target && now.Before(ch.expires) {
+		if kind == "ref" {
+			delete(d.staleRetries, target)
+		}
+		return true
+	}
+	return false
+}
+
+// recordStaleChallenge tracks consecutive stale-challenge proofs for dbscID.
+func (d *dbscStore) recordStaleChallenge(dbscID string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.staleRetries) > 2048 {
+		clear(d.staleRetries)
+	}
+	d.staleRetries[dbscID]++
+	return d.staleRetries[dbscID]
 }
 
 // revoke forgets any pending challenges for the given session/DBSC target.
@@ -100,6 +128,9 @@ func (d *dbscStore) revoke(kind, target string) {
 	if nonce, ok := d.byTarget[key]; ok {
 		delete(d.challenges, nonce)
 		delete(d.byTarget, key)
+	}
+	if kind == "ref" {
+		delete(d.staleRetries, target)
 	}
 }
 
@@ -127,11 +158,12 @@ type dbscCredential struct {
 }
 
 type dbscInstructions struct {
-	SessionIdentifier string           `json:"session_identifier,omitempty"`
-	RefreshURL        string           `json:"refresh_url,omitempty"`
-	Scope             *dbscScope       `json:"scope,omitempty"`
-	Credentials       []dbscCredential `json:"credentials,omitempty"`
-	Continue          *bool            `json:"continue,omitempty"`
+	SessionIdentifier        string           `json:"session_identifier,omitempty"`
+	RefreshURL               string           `json:"refresh_url,omitempty"`
+	Scope                    *dbscScope       `json:"scope,omitempty"`
+	Credentials              []dbscCredential `json:"credentials,omitempty"`
+	AllowedRefreshInitiators []string         `json:"allowed_refresh_initiators,omitempty"`
+	Continue                 *bool            `json:"continue,omitempty"`
 }
 
 func (s *Server) dbscRegistrationHeader(sess *store.Session) string {
@@ -149,6 +181,9 @@ func (s *Server) dbscCookieAttributes() string {
 func (s *Server) dbscSessionInstructions(sess *store.Session) dbscInstructions {
 	// include_site is false so the dashboard session cookie is strictly
 	// scoped to the dashboard origin and never sent to tunnel subdomains.
+	// allowed_refresh_initiators permits redirects from this intergate's
+	// tunnel subdomains (*.<domain>) back to /tunnel-auth to trigger a
+	// seamless DBSC refresh without opening a timing oracle to third parties.
 	return dbscInstructions{
 		SessionIdentifier: sess.DBSCID,
 		RefreshURL:        dbscRefreshPath,
@@ -162,6 +197,7 @@ func (s *Server) dbscSessionInstructions(sess *store.Session) dbscInstructions {
 			Name:       s.cookies.session,
 			Attributes: s.dbscCookieAttributes(),
 		}},
+		AllowedRefreshInitiators: []string{"*." + s.cfg.Domain()},
 	}
 }
 
@@ -271,7 +307,7 @@ func (s *Server) verifyDBSCProof(raw, kind, target string, storedKey []byte, sto
 		}
 	}
 	if !s.dbsc.consume(kind, target, claims.JTI, now) {
-		return "", nil, errors.New("invalid or expired challenge")
+		return "", nil, errDBSCChallenge
 	}
 	if len(storedKey) == 0 {
 		pubJWK, err = json.Marshal(verifyKey)
@@ -296,7 +332,7 @@ func (s *Server) handleDBSCRegister(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("dbsc registration failed; revoking session", "user_id", a.User.ID, "ip", s.clientIP(r), "err", err)
 		s.revokeSession(r.Context(), a.Session)
 		s.clearCookie(w, s.cookies.session)
-		writeDBSCTerminate(w, http.StatusForbidden)
+		writeDBSCTerminate(w, http.StatusUnauthorized)
 		return
 	}
 	token, sess, err := s.store.BindSessionDBSC(
@@ -308,7 +344,7 @@ func (s *Server) handleDBSCRegister(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("dbsc bind failed; revoking session", "user_id", a.User.ID, "err", err)
 		s.revokeSession(r.Context(), a.Session)
 		s.clearCookie(w, s.cookies.session)
-		writeDBSCTerminate(w, http.StatusForbidden)
+		writeDBSCTerminate(w, http.StatusUnauthorized)
 		return
 	}
 	s.log.Info("dbsc session bound", "user_id", a.User.ID, "alg", alg, "ip", s.clientIP(r))
@@ -316,40 +352,63 @@ func (s *Server) handleDBSCRegister(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.dbscSessionInstructions(sess))
 }
 
+func (s *Server) writeDBSCChallenge(w http.ResponseWriter, dbscID string) {
+	challenge := s.dbsc.issue("ref", dbscID, s.now())
+	w.Header().Set("Secure-Session-Challenge", fmt.Sprintf("%q;id=%q", challenge, dbscID))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusForbidden)
+}
+
 // handleDBSCRefresh issues a single-use challenge (403 + Secure-Session-Challenge)
 // or verifies the signed proof and rotates the short-lived session cookie.
-// If proof verification fails, the session and its bound key are revoked.
+// Per W3C DBSC §8.8, 403 is reserved for challenge issuance/retry while 401
+// terminates the browser's bound session. If cryptographic verification fails
+// (or stale challenges are replayed repeatedly), the session and its bound
+// key are revoked immediately.
 func (s *Server) handleDBSCRefresh(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	dbscID := unquoteSFString(r.Header.Get("Sec-Secure-Session-Id"))
 	if dbscID == "" {
-		writeDBSCTerminate(w, http.StatusForbidden)
+		writeDBSCTerminate(w, http.StatusUnauthorized)
 		return
 	}
 	sess, user, err := s.store.SessionByDBSCID(r.Context(), dbscID)
 	if err != nil || !s.cfg.UserAllowed(user.Email, user.Added, string(user.Role)) {
 		s.dbsc.revoke("ref", dbscID)
 		s.clearCookie(w, s.cookies.session)
-		writeDBSCTerminate(w, http.StatusForbidden)
+		writeDBSCTerminate(w, http.StatusUnauthorized)
 		return
 	}
 
 	proof := r.Header.Get("Secure-Session-Response")
 	if strings.TrimSpace(proof) == "" {
 		// Step 1 of refresh: issue a fresh, single-use, expiring challenge.
-		challenge := s.dbsc.issue("ref", sess.DBSCID, s.now())
-		w.Header().Set("Secure-Session-Challenge", fmt.Sprintf("%q;id=%q", challenge, sess.DBSCID))
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusForbidden)
+		s.writeDBSCChallenge(w, sess.DBSCID)
 		return
 	}
 
 	// Step 2 of refresh: verify the signed proof against the stored key.
 	if _, _, err := s.verifyDBSCProof(proof, "ref", sess.DBSCID, sess.DBSCPublicKey, sess.DBSCAlg); err != nil {
+		if errors.Is(err, errDBSCChallenge) {
+			// The signature matched the bound device key, but the signed
+			// challenge was expired or already consumed (browsers cache the
+			// previous challenge across refreshes per W3C DBSC §8.7). Refuse
+			// to refresh and issue a fresh challenge unless retries exceed
+			// the bound.
+			if s.dbsc.recordStaleChallenge(sess.DBSCID) > dbscMaxChallengeRetries {
+				s.log.Warn("dbsc refresh repeated stale challenges; revoking session", "user_id", user.ID, "ip", s.clientIP(r))
+				s.revokeSession(r.Context(), sess)
+				s.clearCookie(w, s.cookies.session)
+				writeDBSCTerminate(w, http.StatusUnauthorized)
+				return
+			}
+			s.writeDBSCChallenge(w, sess.DBSCID)
+			return
+		}
 		s.log.Warn("dbsc refresh verification failed; revoking session", "user_id", user.ID, "ip", s.clientIP(r), "err", err)
 		s.revokeSession(r.Context(), sess)
 		s.clearCookie(w, s.cookies.session)
-		writeDBSCTerminate(w, http.StatusForbidden)
+		writeDBSCTerminate(w, http.StatusUnauthorized)
 		return
 	}
 
@@ -361,7 +420,7 @@ func (s *Server) handleDBSCRefresh(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.revokeSession(r.Context(), sess)
 		s.clearCookie(w, s.cookies.session)
-		writeDBSCTerminate(w, http.StatusForbidden)
+		writeDBSCTerminate(w, http.StatusUnauthorized)
 		return
 	}
 	s.setCookie(w, s.cookies.session, token, refreshed.ExpiresAt)
