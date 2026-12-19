@@ -555,23 +555,22 @@ func TestNonDBSCSessionAndAbsoluteIdleExpiration(t *testing.T) {
 	}
 
 	// Active browser without DBSC slides its short cookie on activity so it is
-	// not logged out every 10 minutes, but still hard-expires at the 12h cap.
+	// not logged out every 10 minutes, and expires once inactive past cookie TTL.
 	activePlain := h.browser(true)
 	h.loginEmailRaw(activePlain, "alice@example.com")
-	for step := 1; step <= 119; step++ {
+	for step := 1; step <= 10; step++ {
 		clk.Advance(6 * time.Minute)
 		if resp, body := send(t, activePlain, "GET", "/api/account", nil, ""); resp.StatusCode != http.StatusOK {
 			t.Fatalf("active non-DBSC session ended early at step %d (%dm): %d %s", step, step*6, resp.StatusCode, body)
 		}
 	}
-	// Total elapsed: 11h54m; advance 7m past the 12h absolute ceiling.
-	clk.Advance(7 * time.Minute)
+	clk.Advance(11 * time.Minute)
 	if resp, _ := send(t, activePlain, "GET", "/api/account", nil, ""); resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("active non-DBSC session survived 12h absolute expiry: %d", resp.StatusCode)
+		t.Fatalf("inactive non-DBSC session survived short cookie expiry: %d", resp.StatusCode)
 	}
 
-	// DBSC-bound session refreshes repeatedly up to the 12h absolute ceiling,
-	// then stops even while active.
+	// DBSC-bound session refreshes repeatedly up to the 7d absolute ceiling
+	// (within the 24h idle timeout), then stops even while active.
 	b := h.browser(true)
 	dev := newDBSCES256(t)
 	login := h.loginEmailRaw(b, "alice@example.com")
@@ -579,8 +578,8 @@ func TestNonDBSCSessionAndAbsoluteIdleExpiration(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("register: %d", resp.StatusCode)
 	}
-	for step := 1; step <= 23; step++ {
-		clk.Advance(30 * time.Minute)
+	for step := 1; step <= 13; step++ {
+		clk.Advance(12 * time.Hour)
 		ch, resp, body := h.dbscChallenge(b, dbscID)
 		if resp.StatusCode != http.StatusForbidden || ch == "" {
 			t.Fatalf("step %d challenge: %d %s", step, resp.StatusCode, body)
@@ -589,11 +588,11 @@ func TestNonDBSCSessionAndAbsoluteIdleExpiration(t *testing.T) {
 			t.Fatalf("step %d refresh: %d %s", step, resp.StatusCode, body)
 		}
 	}
-	// Total elapsed: 11h30m; advance 31m past the 12h absolute ceiling.
-	clk.Advance(31 * time.Minute)
+	// Total elapsed: 6d12h; advance 13h past the 7d absolute ceiling.
+	clk.Advance(13 * time.Hour)
 	ch, resp, body := h.dbscChallenge(b, dbscID)
 	if resp.StatusCode != http.StatusUnauthorized || ch != "" || !strings.Contains(body, `"continue":false`) {
-		t.Fatalf("session survived 12h absolute expiry: %d ch=%q body=%s", resp.StatusCode, ch, body)
+		t.Fatalf("session survived 7d absolute expiry: %d ch=%q body=%s", resp.StatusCode, ch, body)
 	}
 
 	// Logout deletes the session and its associated DBSC public key.

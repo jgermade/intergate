@@ -126,8 +126,8 @@ func TestSessionTTLs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Auth.EffectiveSessionCookieTTL() != 10*time.Minute ||
-		cfg.Auth.EffectiveSessionIdleTTL() != time.Hour ||
-		cfg.Auth.EffectiveSessionMaxTTL() != 12*time.Hour {
+		cfg.Auth.EffectiveSessionIdleTTL() != 24*time.Hour ||
+		cfg.Auth.EffectiveSessionMaxTTL() != 7*24*time.Hour {
 		t.Fatalf("defaults: cookie=%s idle=%s max=%s",
 			cfg.Auth.EffectiveSessionCookieTTL(), cfg.Auth.EffectiveSessionIdleTTL(), cfg.Auth.EffectiveSessionMaxTTL())
 	}
