@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/go-webauthn/webauthn/webauthn"
+	passgate "github.com/jgermade/passgate/go"
 
 	"github.com/jgermade/intergate/internal/config"
 	"github.com/jgermade/intergate/internal/dns"
@@ -92,8 +93,7 @@ type Server struct {
 	signer    signer
 	nonces    *nonceSet
 	codes     *codeStore
-	dbsc      *dbscStore
-	stepUp    *stepUpStore
+	pg        *passgate.Service
 	webauthn  *webauthn.WebAuthn
 	cookies   cookieNames
 	providers []provider
@@ -145,8 +145,6 @@ func New(o Options) (*Server, error) {
 		signer:    signer{key: o.Secret},
 		nonces:    newNonceSet(),
 		codes:     newCodeStore(),
-		dbsc:      newDBSCStore(),
-		stepUp:    newStepUpStore(),
 		version:   o.Version,
 		hostKey:   o.HostKey,
 		wildcard:  o.Wildcard,
@@ -178,6 +176,44 @@ func New(o Options) (*Server, error) {
 		setup:      prefix + "intergate-setup",
 		setupOwner: prefix + "intergate-setup-owner",
 	}
+	pgCfg := passgate.DefaultConfig(s.cfg.DashboardURL(""), "intergate", o.Secret)
+	pgCfg.RPID = s.cfg.Domain()
+	pgCfg.CookieBaseName = "intergate"
+	pgCfg.SessionCookieTTL = s.cfg.Auth.EffectiveSessionCookieTTL()
+	if pgCfg.SessionCookieTTL < passgate.MinSessionCookieTTL {
+		pgCfg.SessionCookieTTL = passgate.MinSessionCookieTTL
+	}
+	pgCfg.SessionIdleTTL = s.cfg.Auth.EffectiveSessionIdleTTL()
+	if pgCfg.SessionIdleTTL < pgCfg.SessionCookieTTL {
+		pgCfg.SessionIdleTTL = pgCfg.SessionCookieTTL
+	}
+	pgCfg.SessionMaxTTL = s.cfg.Auth.EffectiveSessionMaxTTL()
+	if pgCfg.SessionMaxTTL < pgCfg.SessionIdleTTL {
+		pgCfg.SessionMaxTTL = pgCfg.SessionIdleTTL
+	}
+	if ttl := s.cfg.Auth.Email.CodeTTL; ttl >= time.Minute && ttl <= time.Hour {
+		pgCfg.EmailCodeTTL = ttl
+	}
+	pgCfg.DisablePasskeys = !s.cfg.PasskeysEnabled()
+	pgCfg.DBSCIncludeSite = false
+	pgCfg.DBSCAllowedRefreshInitiators = []string{"*." + s.cfg.Domain()}
+	pgCfg.DBSCRegisterPath = dbscRegisterPath
+	pgCfg.DBSCRefreshPath = dbscRefreshPath
+	pg, err := passgate.New(
+		pgCfg,
+		&passgateStoreAdapter{s: s.store},
+		&passgateMailerAdapter{srv: s},
+		passgate.WithClock(func() time.Time { return s.now() }),
+		passgate.WithLogger(s.log),
+		passgate.WithEmailPolicy(func(email string) bool {
+			return s.emailAllowed(context.Background(), email)
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("web: passgate: %w", err)
+	}
+	s.pg = pg
+
 	if s.cfg.PasskeysEnabled() {
 		wa, err := webauthn.New(&webauthn.Config{
 			RPID:          s.cfg.Domain(),
@@ -200,7 +236,6 @@ func New(o Options) (*Server, error) {
 			s.providers = append(s.providers, newOIDCProvider(pc, redirect, client))
 		}
 	}
-	var err error
 	if s.shell, err = template.ParseFS(assets, "templates/app.html"); err != nil {
 		return nil, fmt.Errorf("web: %w", err)
 	}
@@ -385,33 +420,32 @@ func (s *Server) withSession(next http.Handler) http.Handler {
 			s.log.Warn("dbsc refresh skipped by browser", "reason", skipped, "path", r.URL.Path, "ip", s.clientIP(r))
 		}
 		if c, err := r.Cookie(s.cookies.session); err == nil && c.Value != "" {
-			sess, user, err := s.store.SessionByToken(r.Context(), c.Value)
+			pgSess, pgUser, err := s.pg.AuthenticateCookie(r.Context(), c.Value)
 			switch {
-			case err == nil && s.cfg.UserAllowed(user.Email, user.Added, string(user.Role)):
-				idleTTL := s.cfg.Auth.EffectiveSessionIdleTTL()
-				cookieTTL := s.cfg.Auth.EffectiveSessionCookieTTL()
-				now := s.now()
-				// Active non-DBSC sessions slide their short cookie up to the
-				// idle and absolute ceilings so active users on browsers without
-				// DBSC are not logged out every 10 minutes. DBSC-bound sessions
-				// never slide their short cookie here; they must refresh via
-				// cryptographic proof at /auth/dbsc/refresh.
-				if !sess.DeviceBound() && !sess.PrevTokenUsed && sess.ExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.ExpiresAt.Sub(now) < cookieTTL/2 {
-					if newExp, updated, err := s.store.ExtendUnboundSession(r.Context(), sess.ID, cookieTTL, idleTTL); err != nil {
-						s.log.Warn("extend unbound session", "err", err)
-					} else if updated {
-						sess.ExpiresAt = newExp
-						s.setCookie(w, s.cookies.session, c.Value, newExp)
+			case err == nil:
+				user, uerr := s.store.UserByID(r.Context(), pgUser.ID)
+				if uerr != nil {
+					if errors.Is(uerr, store.ErrNotFound) {
+						if r.URL.Path != dbscRefreshPath {
+							s.clearCookie(w, s.cookies.session)
+						}
+						break
 					}
-				} else if sess.IdleExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.IdleExpiresAt.Sub(now) < idleTTL-time.Minute {
-					if err := s.store.TouchSessionIdle(r.Context(), sess.ID, idleTTL); err != nil {
-						s.log.Warn("touch session idle", "err", err)
+					s.log.Error("load user", "err", uerr)
+					if isAPI(r) {
+						jsonError(w, http.StatusInternalServerError, msgInternal)
+					} else {
+						s.pageError(w, r, http.StatusInternalServerError, msgInternal)
 					}
+					return
+				}
+				if pgSess.CookieExtended {
+					s.setCookie(w, s.cookies.session, c.Value, pgSess.ExpiresAt)
 				}
 				role := store.Role(s.cfg.UserRole(user.Email, string(user.Role)))
-				a := &authInfo{Session: sess, User: user, Role: role, Admin: role != store.RoleUser}
+				a := &authInfo{Session: toStoreSession(pgSess), User: user, Role: role, Admin: role != store.RoleUser}
 				r = r.WithContext(context.WithValue(r.Context(), authKey, a))
-			case err != nil && !errors.Is(err, store.ErrNotFound):
+			case !errors.Is(err, passgate.ErrUnauthenticated):
 				s.log.Error("load session", "err", err)
 				if isAPI(r) {
 					jsonError(w, http.StatusInternalServerError, msgInternal)

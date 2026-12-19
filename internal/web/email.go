@@ -5,16 +5,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
-	"net/mail"
-	"strings"
 	"sync"
 	"time"
 
-	g2smail "github.com/jgermade/intergate/internal/mail"
-	"github.com/jgermade/intergate/internal/store"
+	passgate "github.com/jgermade/passgate/go"
 )
 
 const (
@@ -27,11 +25,13 @@ const (
 )
 
 // emailFlow is kept in a signed cookie between asking for a code and
-// entering it, so a code only works in the browser that asked for it.
+// entering it, pairing passgate's signed flow cookie with intergate's
+// post-login redirect target.
 type emailFlow struct {
-	ID       string `json:"i"`
+	ID       string `json:"i,omitempty"`
+	PGCookie string `json:"p,omitempty"`
 	Email    string `json:"e"`
-	Redirect string `json:"r"`
+	Redirect string `json:"r,omitempty"`
 }
 
 type pendingCode struct {
@@ -40,8 +40,8 @@ type pendingCode struct {
 	attempts int
 }
 
-// codeStore keeps pending sign-in codes in memory and rate-limits how many
-// are sent. Codes do not survive a restart; users just ask for a new one.
+// codeStore keeps pending verification codes in memory for setup and relay
+// email verification flows and rate-limits how many are sent.
 type codeStore struct {
 	mu      sync.Mutex
 	pending map[string]*pendingCode
@@ -159,9 +159,8 @@ func (s *Server) withEmail(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// handleEmailLogin sends a sign-in code. The response is the same whether
-// or not the address may sign in, so it reveals nothing about accounts,
-// and addresses that may not sign in get no email at all.
+// handleEmailLogin delegates OTP issuance, rate limiting, and anti-enumeration
+// to passgate.Service.
 func (s *Server) handleEmailLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email    string `json:"email"`
@@ -170,44 +169,23 @@ func (s *Server) handleEmailLogin(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	addr, err := mail.ParseAddress(strings.TrimSpace(req.Email))
-	if err != nil || addr.Name != "" {
-		jsonError(w, http.StatusBadRequest, "Enter a valid email address.")
+	email, pgCookie, err := s.pg.StartEmailLogin(r.Context(), req.Email, s.clientIP(r))
+	if err != nil {
+		switch {
+		case errors.Is(err, passgate.ErrInvalidInput):
+			jsonError(w, http.StatusBadRequest, "Enter a valid email address.")
+		case errors.Is(err, passgate.ErrRateLimited):
+			jsonError(w, http.StatusTooManyRequests, "Too many codes requested. Wait a few minutes and try again.")
+		default:
+			s.internalError(w, "start email login", err)
+		}
 		return
 	}
-	email := store.NormalizeEmail(addr.Address)
-	if !s.codes.byIP.allow(s.clientIP(r)) || !s.codes.byEmail.allow(email) {
-		jsonError(w, http.StatusTooManyRequests, "Too many codes requested. Wait a few minutes and try again.")
-		return
-	}
-
-	flow := emailFlow{ID: randomString(16), Email: email, Redirect: localPath(req.Redirect)}
-	ttl := s.cfg.Auth.Email.CodeTTL
-	if s.mayUseEmail(r.Context(), email) {
-		code := sixDigits()
-		s.codes.add(flow.ID, code, ttl)
-		msg := g2smail.Code{
-			To:      email,
-			Code:    code,
-			Subject: "is your intergate sign-in code",
-			Heading: "Your sign-in code",
-			Intro:   "Enter this code to sign in to intergate at " + s.cfg.Domain() + ".",
-			TTL:     ttl,
-			Note:    "If you did not try to sign in, you can ignore this email: nobody can sign in without the code.",
-			Site:    s.cfg.DashboardURL("/"),
-		}.Message()
-		// Send in the background so the response time doesn't tell
-		// whether an email was sent.
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), emailSendDeadline)
-			defer cancel()
-			if err := s.mailer.Send(ctx, msg); err != nil {
-				s.log.Error("send sign-in code", "to", email, "err", err)
-			}
-		}()
-	} else {
+	if !s.emailAllowed(r.Context(), email) {
 		s.log.Info("sign-in code not sent: address may not sign in", "email", email, "ip", s.clientIP(r))
 	}
+	ttl := s.cfg.Auth.Email.CodeTTL
+	flow := emailFlow{PGCookie: pgCookie, Email: email, Redirect: localPath(req.Redirect)}
 	s.setCookie(w, s.cookies.emailLogin, s.signer.sign("email-login", flow, ttl), s.now().Add(ttl))
 	writeJSON(w, http.StatusOK, map[string]string{"email": email})
 }
@@ -217,12 +195,6 @@ func (s *Server) handleEmailLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleEmailCancel(w http.ResponseWriter, r *http.Request) {
 	s.clearCookie(w, s.cookies.emailLogin)
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// mayUseEmail reports whether a code should be sent to email.
-func (s *Server) mayUseEmail(ctx context.Context, email string) bool {
-	u, err := s.store.UserByEmail(ctx, email)
-	return s.emailAllowed(ctx, email) && (err != nil || !u.Disabled)
 }
 
 // emailAllowed reports whether whoever proves they own email may sign in:
@@ -259,25 +231,38 @@ func (s *Server) handleCodeLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, apiError{Error: "Your sign-in attempt expired. Ask for a new code.", Expired: true})
 		return
 	}
-	code := strings.Join(strings.Fields(req.Code), "")
-	switch s.codes.check(f.ID, code) {
-	case codeWrong:
-		jsonError(w, http.StatusUnauthorized, "That code is not right. Check the email and try again.")
-		return
-	case codeExpired:
-		s.clearCookie(w, s.cookies.emailLogin)
-		writeJSON(w, http.StatusUnauthorized, apiError{Error: "That code has expired or was tried too many times. Ask for a new one.", Expired: true})
+	var prevToken string
+	if c, err := r.Cookie(s.cookies.session); err == nil {
+		prevToken = c.Value
+	}
+	started, err := s.pg.FinishEmailLogin(r.Context(), f.PGCookie, req.Code, prevToken)
+	if err != nil {
+		switch {
+		case errors.Is(err, passgate.ErrInvalidCode):
+			jsonError(w, http.StatusUnauthorized, "That code is not right. Check the email and try again.")
+		case errors.Is(err, passgate.ErrCodeExpired):
+			s.clearCookie(w, s.cookies.emailLogin)
+			writeJSON(w, http.StatusUnauthorized, apiError{Error: "That code has expired or was tried too many times. Ask for a new one.", Expired: true})
+		case errors.Is(err, passgate.ErrForbidden):
+			s.clearCookie(w, s.cookies.emailLogin)
+			if u, uerr := s.store.UserByEmail(r.Context(), f.Email); uerr == nil && u.Disabled {
+				jsonError(w, http.StatusForbidden, "Your account has been disabled by an administrator.")
+			} else {
+				jsonError(w, http.StatusForbidden, fmt.Sprintf("The account %s is not allowed to use this intergate.", f.Email))
+			}
+		default:
+			s.internalError(w, "finish email login", err)
+		}
 		return
 	}
 	s.clearCookie(w, s.cookies.emailLogin)
-	user, err := s.store.EnsureUser(r.Context(), f.Email)
+	user, err := s.store.UserByID(r.Context(), started.User.ID)
 	if err != nil {
 		s.internalError(w, "load user", err)
 		return
 	}
-	if msg, ok := s.startSession(w, r, user, "email"); !ok {
-		jsonError(w, http.StatusForbidden, msg)
-		return
-	}
+	s.log.Info("signed in", "method", "email", "email", user.Email, "user_id", user.ID, "ip", s.clientIP(r))
+	w.Header().Set("Secure-Session-Registration", started.DBSCRegistrationHeader)
+	s.setCookie(w, s.cookies.session, started.CookieToken, started.Session.ExpiresAt)
 	writeJSON(w, http.StatusOK, map[string]string{"redirect": s.afterLogin(r, user, f.Redirect)})
 }

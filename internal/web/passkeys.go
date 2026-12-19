@@ -202,8 +202,6 @@ func (s *Server) handlePasskeyRegister(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Auth.EffectiveSessionCookieTTL(),
 		s.cfg.Auth.EffectiveSessionIdleTTL(),
 	); err == nil {
-		s.stepUp.revokeSession(oldID)
-		s.dbsc.revoke("reg", oldID)
 		s.setCookie(w, s.cookies.session, newToken, rotated.ExpiresAt)
 		w.Header().Set("X-CSRF-Token", rotated.CSRFToken)
 	} else {

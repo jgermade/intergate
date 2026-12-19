@@ -68,14 +68,9 @@ func (s *Server) revokeSession(ctx context.Context, sess *store.Session) {
 	if sess == nil {
 		return
 	}
-	if err := s.store.DeleteSession(ctx, sess.ID); err != nil {
+	if err := s.pg.RevokeSession(ctx, toPGSession(sess)); err != nil {
 		s.log.Error("delete session", "err", err)
 	}
-	s.dbsc.revoke("reg", sess.ID)
-	if sess.DBSCID != "" {
-		s.dbsc.revoke("ref", sess.DBSCID)
-	}
-	s.stepUp.revokeSession(sess.ID)
 }
 
 // startSession signs user in on this browser. It revokes any previous
@@ -89,23 +84,18 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, user *stor
 		s.log.Info("sign-in denied", "method", method, "email", user.Email)
 		return fmt.Sprintf("The account %s is not allowed to use this intergate.", user.Email), false
 	}
-	if prev := currentAuth(r); prev != nil {
-		s.revokeSession(r.Context(), prev.Session)
+	var prevToken string
+	if c, err := r.Cookie(s.cookies.session); err == nil {
+		prevToken = c.Value
 	}
-	token, sess, err := s.store.CreateSessionWithLimits(
-		r.Context(),
-		user.ID,
-		s.cfg.Auth.EffectiveSessionCookieTTL(),
-		s.cfg.Auth.EffectiveSessionIdleTTL(),
-		s.cfg.Auth.EffectiveSessionMaxTTL(),
-	)
+	started, err := s.pg.StartSession(r.Context(), toPGUser(user), prevToken)
 	if err != nil {
 		s.log.Error("create session", "err", err)
 		return msgInternal, false
 	}
 	s.log.Info("signed in", "method", method, "email", user.Email, "user_id", user.ID, "ip", s.clientIP(r))
-	w.Header().Set("Secure-Session-Registration", s.dbscRegistrationHeader(sess))
-	s.setCookie(w, s.cookies.session, token, sess.ExpiresAt)
+	w.Header().Set("Secure-Session-Registration", started.DBSCRegistrationHeader)
+	s.setCookie(w, s.cookies.session, started.CookieToken, started.Session.ExpiresAt)
 	return "", true
 }
 
