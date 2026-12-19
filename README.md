@@ -670,8 +670,8 @@ auth:
   other hosts.
   - Sessions use a **short-lived cookie** (`auth.session_cookie_ttl`, 5–10 min,
     default `10m`) plus an **inactivity timeout** (`auth.session_idle_ttl`,
-    default `1h`) and an **absolute ceiling** (`auth.session_max_ttl`, default
-    `12h`). Signing in again revokes any previous session cookie.
+    default `24h`) and an **absolute ceiling** (`auth.session_max_ttl`, default
+    `7d`). Signing in again revokes any previous session cookie.
   - On sign-in, intergate advertises **DBSC** (`Secure-Session-Registration`
     with `ES256`/`RS256`, scoped to the dashboard origin with
     `include_site: false` and `allowed_refresh_initiators: ["*.<domain>"]`).

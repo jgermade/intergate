@@ -283,10 +283,10 @@ type AuthConfig struct {
 	// possession of their device-bound key; other browsers sign in again
 	// when it expires.
 	SessionCookieTTL time.Duration `yaml:"session_cookie_ttl"`
-	// SessionIdleTTL ends a session after this much inactivity (default 1h).
+	// SessionIdleTTL ends a session after this much inactivity (default 24h).
 	SessionIdleTTL time.Duration `yaml:"session_idle_ttl"`
 	// SessionMaxTTL is the absolute lifetime of a session from sign-in
-	// regardless of activity or DBSC refreshes (default 12h).
+	// regardless of activity or DBSC refreshes (default 7d).
 	SessionMaxTTL time.Duration `yaml:"session_max_ttl"`
 	// AllowEveryone lets any account with a verified email sign in. When
 	// false, only AllowedEmails, AllowedDomains and Admins can sign in.
@@ -484,10 +484,10 @@ func (c *Config) setDefaults() {
 		c.Auth.SessionCookieTTL = 10 * time.Minute
 	}
 	if c.Auth.SessionIdleTTL == 0 {
-		c.Auth.SessionIdleTTL = time.Hour
+		c.Auth.SessionIdleTTL = 24 * time.Hour
 	}
 	if c.Auth.SessionMaxTTL == 0 {
-		c.Auth.SessionMaxTTL = 12 * time.Hour
+		c.Auth.SessionMaxTTL = 7 * 24 * time.Hour
 	}
 	if c.Admin.Socket == "" {
 		c.Admin.Socket = filepath.Join(c.DataDir, "admin.sock")

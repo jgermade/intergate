@@ -152,8 +152,16 @@
     }
   }
 
-  const removePort = async port => {
-    if (!confirm(`Delete the port "${port.name}" (${port.address})? Its number goes back to the pool, and a new port may get it.`)) return
+  let removingPort = null
+  let removePortOpen = false
+  const removePort = port => {
+    removingPort = port
+    removePortOpen = true
+  }
+  const confirmRemovePort = async () => {
+    const port = removingPort
+    if (!port) return
+    removePortOpen = false
     try {
       await api("DELETE", `${path()}/ports/${port.id}`)
       toast(`Deleted ${port.name}.`)
@@ -306,5 +314,13 @@
   <template :slot.foot>
     <Button variant="secondary" @click="editOpen = false">Cancel</Button>
     <Button type="submit" form="edit-port">Save</Button>
+  </template>
+</Modal>
+
+<Modal :open="removePortOpen" :title="removingPort ? 'Delete the port “' + removingPort.name + '”?' : ''" @close="removePortOpen = false">
+  <p :if="removingPort" class="muted"><code>{{ removingPort.address }}</code> goes back to the pool, and a new port may get it.</p>
+  <template :slot.foot>
+    <Button variant="secondary" @click="removePortOpen = false">Cancel</Button>
+    <Button variant="danger" @click="confirmRemovePort">Delete</Button>
   </template>
 </Modal>

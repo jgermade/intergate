@@ -167,8 +167,16 @@
     load()
   }
 
-  const removeKey = async key => {
-    if (!confirm(`Remove the key "${key.name}"? Whoever uses it can no longer open this tunnel.`)) return
+  let removingKey = null
+  let removeKeyOpen = false
+  const removeKey = key => {
+    removingKey = key
+    removeKeyOpen = true
+  }
+  const confirmRemoveKey = async () => {
+    const key = removingKey
+    if (!key) return
+    removeKeyOpen = false
     try {
       await api("DELETE", `${path()}/keys/${key.id}`)
       toast(`Removed the key "${key.name}".`)
@@ -179,9 +187,18 @@
   }
 
   let newSubName = ""
-  const rename = async () => {
+  let renameTarget = ""
+  let renameOpen = false
+  const rename = () => {
     const to = newSubName.trim().toLowerCase()
-    if (!confirm(`Rename ${sub.name}.${app.domain} to ${to}.${app.domain}? Its tunnel and ports disconnect until clients connect with the new name, and ${sub.name} becomes free for anyone.`)) return
+    if (!to || to === sub.name) return
+    renameTarget = to
+    renameOpen = true
+  }
+  const confirmRename = async () => {
+    const to = renameTarget
+    if (!to) return
+    renameOpen = false
     try {
       const renamed = await api("PATCH", path(), { name: to })
       toast(`Renamed to ${renamed.name}.${app.domain}. Connect again with the new name.`)
@@ -313,4 +330,20 @@
       </form>
     </Card>
   </div>
+
+  <Modal :open="removeKeyOpen" :title="removingKey ? 'Remove the key “' + removingKey.name + '”?' : ''" @close="removeKeyOpen = false">
+    <p class="muted">Whoever uses it can no longer open this tunnel.</p>
+    <template :slot.foot>
+      <Button variant="secondary" @click="removeKeyOpen = false">Cancel</Button>
+      <Button variant="danger" @click="confirmRemoveKey">Remove</Button>
+    </template>
+  </Modal>
+
+  <Modal :open="renameOpen" :title="'Rename ' + sub.name + '.' + app.domain + '?'" @close="renameOpen = false">
+    <p class="muted">It will become <strong>{{ renameTarget }}.{{ app.domain }}</strong>. Its tunnel and ports disconnect until clients connect with the new name, and <code>{{ sub.name }}</code> becomes free for anyone.</p>
+    <template :slot.foot>
+      <Button variant="secondary" @click="renameOpen = false">Cancel</Button>
+      <Button variant="danger" @click="confirmRename">Rename</Button>
+    </template>
+  </Modal>
 </div>
