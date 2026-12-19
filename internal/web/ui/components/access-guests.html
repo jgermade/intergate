@@ -12,6 +12,7 @@
     Alert,
     Badge,
     Button,
+    Modal,
     Select,
   ] = await C79.importAll([
     "@ui/lib/store.js",
@@ -20,6 +21,7 @@
     "@theme/components/alert.html",
     "@theme/components/badge.html",
     "@theme/components/button.html",
+    "@theme/components/modal.html",
     "@theme/components/select.html",
   ])
 
@@ -77,8 +79,16 @@
     busy = false
   }
 
-  const remove = async guest => {
-    if (!confirm(`Stop ${guest.email} from opening ${host()}? It takes effect on their next request.`)) return
+  let removingGuest = null
+  let removeGuestOpen = false
+  const remove = guest => {
+    removingGuest = guest
+    removeGuestOpen = true
+  }
+  const confirmRemove = async () => {
+    const guest = removingGuest
+    if (!guest) return
+    removeGuestOpen = false
     try {
       await api("DELETE", `${path()}/${guest.id}`)
       toast(`${guest.email} can no longer open ${host()}.`)
@@ -131,3 +141,11 @@
   <p :elseif="sub.can_invite && !full" class="hint">There is nobody to invite yet: no one else has an account here. Once someone signs up, they can be invited.</p>
   <p :elseif="sub.can_invite" class="hint">A subdomain can be shared with at most {{ sub.guests_limit }} people: remove one to invite another.</p>
 </section>
+
+<Modal :open="removeGuestOpen" :title="removingGuest ? 'Stop ' + removingGuest.email + ' from opening ' + host() + '?' : ''" @close="removeGuestOpen = false">
+  <p class="muted">It takes effect on their next request.</p>
+  <template :slot.foot>
+    <Button variant="secondary" @click="removeGuestOpen = false">Cancel</Button>
+    <Button variant="danger" @click="confirmRemove">Remove</Button>
+  </template>
+</Modal>

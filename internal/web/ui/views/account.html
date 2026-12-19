@@ -177,8 +177,16 @@
     ? `${passkey.provider} · ${kindOf(passkey).note}`
     : kindOf(passkey).label
 
-  const removePasskey = async passkey => {
-    if (!confirm(`Remove the passkey "${passkey.name}"?`)) return
+  let removingPasskey = null
+  let removePasskeyOpen = false
+  const removePasskey = passkey => {
+    removingPasskey = passkey
+    removePasskeyOpen = true
+  }
+  const confirmRemovePasskey = async () => {
+    const passkey = removingPasskey
+    if (!passkey) return
+    removePasskeyOpen = false
     try {
       await api("DELETE", "/account/passkeys/" + passkey.id)
       toast("Passkey removed. Also delete it from your device or password manager.")
@@ -213,6 +221,14 @@
   <template :slot.foot>
     <Button variant="secondary" @click="signingOut = false">Cancel</Button>
     <Button variant="dark" @click="signOut">Sign out</Button>
+  </template>
+</Modal>
+
+<Modal :open="removePasskeyOpen" :title="removingPasskey ? 'Remove the passkey “' + removingPasskey.name + '”?' : ''" @close="removePasskeyOpen = false">
+  <p class="muted">You won’t be able to sign in with this passkey anymore. You can also delete it from your device or password manager.</p>
+  <template :slot.foot>
+    <Button variant="secondary" @click="removePasskeyOpen = false">Cancel</Button>
+    <Button variant="danger" @click="confirmRemovePasskey">Remove</Button>
   </template>
 </Modal>
 
