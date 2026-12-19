@@ -25,8 +25,8 @@ type passkeyUser struct {
 }
 
 func (p *passkeyUser) WebAuthnID() []byte                         { return p.user.WebAuthnID }
-func (p *passkeyUser) WebAuthnName() string                       { return p.user.Email }
-func (p *passkeyUser) WebAuthnDisplayName() string                { return p.user.DisplayName() }
+func (p *passkeyUser) WebAuthnName() string                       { return "intergate:" + p.user.Email }
+func (p *passkeyUser) WebAuthnDisplayName() string                { return "intergate:" + p.user.Email }
 func (p *passkeyUser) WebAuthnCredentials() []webauthn.Credential { return p.creds }
 
 func (s *Server) passkeyUser(ctx context.Context, u *store.User) (*passkeyUser, error) {

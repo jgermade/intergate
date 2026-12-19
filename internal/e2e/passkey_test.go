@@ -149,6 +149,9 @@ func (h *harness) registerPasskey(c *http.Client, a *softAuthenticator) {
 	if resp.StatusCode != http.StatusOK {
 		h.t.Fatalf("registration options: %d %s", resp.StatusCode, opts)
 	}
+	if !strings.Contains(string(opts), `"name":"intergate:`) || !strings.Contains(string(opts), `"displayName":"intergate:`) {
+		h.t.Fatalf("expected intergate:<email> in passkey user entity, got %s", opts)
+	}
 	resp, body := postJSON(h.t, c, "/api/account/passkeys?name=Test+key", a.create(h.t, opts, "http://"+domain), boot.CSRF)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"name":"Test key"`) {
 		h.t.Fatalf("register passkey: %d %s", resp.StatusCode, body)
