@@ -4,7 +4,7 @@
   // (`?tab=keys` or `passkeys` opens one). Right after a first sign-in
   // (`?welcome=1`) it suggests adding a passkey before going on.
   const [
-    { app, go, query, toast },
+    { app, go, query, toast, requestStepUp },
     { api },
     { ago, date },
     { supported, register, problem },
@@ -131,7 +131,12 @@
     busy = true
     error = ""
     try {
-      const added = await register(passkeyName)
+      let stepUpToken = ""
+      if (passkeys.length > 0) {
+        const methods = app.email ? ["passkey", "email"] : ["passkey"]
+        stepUpToken = await requestStepUp(methods)
+      }
+      const added = await register(passkeyName, { stepUpToken })
       passkeyName = ""
       addingPasskey = false
       toast(`Passkey "${added.name}" added. Next time, sign in with it.`)

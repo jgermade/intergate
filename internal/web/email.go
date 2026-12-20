@@ -169,7 +169,7 @@ func (s *Server) handleEmailLogin(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	email, pgCookie, err := s.pg.StartEmailLogin(r.Context(), req.Email, s.clientIP(r))
+	email, pgCookie, err := s.pg.StartEmailLogin(r.Context(), req.Email, s.clientIP(r), r.Header.Get("Accept-Language"))
 	if err != nil {
 		switch {
 		case errors.Is(err, passgate.ErrInvalidInput):

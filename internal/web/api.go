@@ -26,8 +26,9 @@ type apiError struct {
 	Error string `json:"error"`
 	// Expired tells the sign-in form to start over and ask for a new code.
 	Expired bool `json:"expired,omitempty"`
-	// StepUpRequired tells the dashboard to verify a passkey and retry.
-	StepUpRequired bool `json:"step_up_required,omitempty"`
+	// StepUpRequired tells the dashboard to verify a passkey or email code and retry.
+	StepUpRequired bool     `json:"step_up_required,omitempty"`
+	StepUpMethods  []string `json:"step_up_methods,omitempty"`
 }
 
 func jsonError(w http.ResponseWriter, status int, msg string) {

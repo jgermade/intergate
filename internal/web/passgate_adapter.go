@@ -12,8 +12,9 @@ import (
 )
 
 // passgateStoreAdapter bridges intergate's existing SQLite store.Store to
-// passgate.Store without changing the database schema or losing existing
-// users, roles, guests, subdomains, or passkeys.
+// passgate.Store (UserStore + CredentialStore + SessionStore) without changing
+// the database schema or losing existing users, roles, guests, subdomains, or
+// passkeys.
 type passgateStoreAdapter struct {
 	s *store.Store
 }
@@ -25,10 +26,7 @@ func toPGUser(u *store.User) *passgate.User {
 	return &passgate.User{
 		ID:              u.ID,
 		Email:           u.Email,
-		WebAuthnID:      u.WebAuthnID,
 		Disabled:        u.Disabled,
-		CreatedAt:       u.CreatedAt,
-		LastLoginAt:     u.LastLoginAt,
 		EmailVerifiedAt: u.CreatedAt.Unix(),
 	}
 }
@@ -99,17 +97,7 @@ func mapStoreErr(err error) error {
 	return err
 }
 
-func (a *passgateStoreAdapter) EnsureUser(ctx context.Context, email string, _ time.Time) (*passgate.User, error) {
-	u, err := a.s.EnsureUser(ctx, email)
-	if err != nil {
-		return nil, mapStoreErr(err)
-	}
-	return toPGUser(u), nil
-}
-
-func (a *passgateStoreAdapter) CreateUser(_ context.Context, _, _, _ string, _ int64, _ time.Time) (*passgate.User, error) {
-	return nil, passgate.ErrNotFound
-}
+// --- passgate.UserStore ---
 
 func (a *passgateStoreAdapter) UserByID(ctx context.Context, id int64) (*passgate.User, error) {
 	u, err := a.s.UserByID(ctx, id)
@@ -131,32 +119,50 @@ func (a *passgateStoreAdapter) UserByUsername(_ context.Context, _ string) (*pas
 	return nil, passgate.ErrNotFound
 }
 
-func (a *passgateStoreAdapter) UserByWebAuthnID(ctx context.Context, webAuthnID []byte) (*passgate.User, error) {
-	u, err := a.s.UserByWebAuthnID(ctx, webAuthnID)
+func (a *passgateStoreAdapter) CreateUser(ctx context.Context, email, _ string, _ int64, _ time.Time) (*passgate.User, error) {
+	u, err := a.s.EnsureUser(ctx, email)
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
 	return toPGUser(u), nil
 }
 
-func (a *passgateStoreAdapter) UserPasswordHash(_ context.Context, _ int64) (string, error) {
-	return "", nil
-}
-
-func (a *passgateStoreAdapter) SetUserPassword(_ context.Context, _ int64, _ string) error {
-	return passgate.ErrNotFound
-}
-
 func (a *passgateStoreAdapter) MarkEmailVerified(ctx context.Context, userID int64, _ time.Time) (*passgate.User, error) {
 	return a.UserByID(ctx, userID)
 }
 
-func (a *passgateStoreAdapter) SetUserDisabled(ctx context.Context, userID int64, disabled bool) error {
-	return mapStoreErr(a.s.SetUserDisabled(ctx, userID, disabled))
+func (a *passgateStoreAdapter) SetUserEmail(_ context.Context, _ int64, _ string, _ int64) (*passgate.User, error) {
+	return nil, passgate.ErrForbidden
 }
 
-func (a *passgateStoreAdapter) DeleteUser(ctx context.Context, userID int64) error {
-	return mapStoreErr(a.s.DeleteUser(ctx, userID))
+// --- passgate.CredentialStore ---
+
+func (a *passgateStoreAdapter) PasswordHash(_ context.Context, _ int64) (string, error) {
+	return "", nil
+}
+
+func (a *passgateStoreAdapter) SetPasswordHash(_ context.Context, _ int64, _ string) error {
+	return passgate.ErrNotFound
+}
+
+func (a *passgateStoreAdapter) WebAuthnHandle(ctx context.Context, userID int64) ([]byte, error) {
+	u, err := a.s.UserByID(ctx, userID)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	return u.WebAuthnID, nil
+}
+
+func (a *passgateStoreAdapter) SetWebAuthnHandle(_ context.Context, _ int64, _ []byte) error {
+	return nil
+}
+
+func (a *passgateStoreAdapter) UserIDByWebAuthnHandle(ctx context.Context, handle []byte) (int64, error) {
+	u, err := a.s.UserByWebAuthnID(ctx, handle)
+	if err != nil {
+		return 0, mapStoreErr(err)
+	}
+	return u.ID, nil
 }
 
 func (a *passgateStoreAdapter) SetTOTPPending(_ context.Context, _ int64, _ []byte) error {
@@ -171,7 +177,7 @@ func (a *passgateStoreAdapter) TOTPByUser(_ context.Context, _ int64) (*passgate
 	return nil, nil
 }
 
-func (a *passgateStoreAdapter) ListConfirmedTOTPs(_ context.Context) ([]passgate.ConfirmedTOTP, error) {
+func (a *passgateStoreAdapter) ListConfirmedTOTPs(_ context.Context) ([]*passgate.TOTPRecord, error) {
 	return nil, nil
 }
 
@@ -215,7 +221,33 @@ func (a *passgateStoreAdapter) DeletePasskey(ctx context.Context, userID, passke
 	return mapStoreErr(a.s.DeletePasskey(ctx, userID, passkeyID))
 }
 
-func (a *passgateStoreAdapter) CreateSession(ctx context.Context, userID int64, _ time.Time, cookieTTL, idleTTL, maxTTL time.Duration) (string, *passgate.Session, error) {
+func (a *passgateStoreAdapter) AddAPIKey(_ context.Context, _ passgate.NewAPIKey) (*passgate.APIKeyRecord, error) {
+	return nil, passgate.ErrForbidden
+}
+
+func (a *passgateStoreAdapter) APIKeyByHash(_ context.Context, _ [32]byte) (*passgate.APIKeyRecord, error) {
+	return nil, passgate.ErrNotFound
+}
+
+func (a *passgateStoreAdapter) APIKeysByUser(_ context.Context, _ int64) ([]*passgate.APIKeyRecord, error) {
+	return nil, nil
+}
+
+func (a *passgateStoreAdapter) TouchAPIKey(_ context.Context, _ int64, _ time.Time) error {
+	return nil
+}
+
+func (a *passgateStoreAdapter) DeleteAPIKey(_ context.Context, _, _ int64) error {
+	return passgate.ErrNotFound
+}
+
+func (a *passgateStoreAdapter) DeleteUserCredentials(_ context.Context, _ int64) error {
+	return nil
+}
+
+// --- passgate.SessionStore ---
+
+func (a *passgateStoreAdapter) CreateSession(ctx context.Context, userID int64, _ time.Time, cookieTTL, idleTTL, maxTTL time.Duration, _ bool) (string, *passgate.Session, error) {
 	tok, sess, err := a.s.CreateSessionWithLimits(ctx, userID, cookieTTL, idleTTL, maxTTL)
 	if err != nil {
 		return "", nil, mapStoreErr(err)
@@ -223,28 +255,28 @@ func (a *passgateStoreAdapter) CreateSession(ctx context.Context, userID int64, 
 	return tok, toPGSession(sess), nil
 }
 
-func (a *passgateStoreAdapter) SessionByToken(ctx context.Context, token string, _ time.Time) (*passgate.Session, *passgate.User, error) {
-	sess, u, err := a.s.SessionByToken(ctx, token)
+func (a *passgateStoreAdapter) SessionByToken(ctx context.Context, token string, _ time.Time) (*passgate.Session, error) {
+	sess, _, err := a.s.SessionByToken(ctx, token)
 	if err != nil {
-		return nil, nil, mapStoreErr(err)
+		return nil, mapStoreErr(err)
 	}
-	return toPGSession(sess), toPGUser(u), nil
+	return toPGSession(sess), nil
 }
 
-func (a *passgateStoreAdapter) SessionByID(ctx context.Context, id string, _ time.Time) (*passgate.Session, *passgate.User, error) {
-	sess, u, err := a.s.SessionByID(ctx, id)
+func (a *passgateStoreAdapter) SessionByID(ctx context.Context, id string, _ time.Time) (*passgate.Session, error) {
+	sess, _, err := a.s.SessionByID(ctx, id)
 	if err != nil {
-		return nil, nil, mapStoreErr(err)
+		return nil, mapStoreErr(err)
 	}
-	return toPGSession(sess), toPGUser(u), nil
+	return toPGSession(sess), nil
 }
 
-func (a *passgateStoreAdapter) SessionByDBSCID(ctx context.Context, dbscID string, _ time.Time) (*passgate.Session, *passgate.User, error) {
-	sess, u, err := a.s.SessionByDBSCID(ctx, dbscID)
+func (a *passgateStoreAdapter) SessionByDBSCID(ctx context.Context, dbscID string, _ time.Time) (*passgate.Session, error) {
+	sess, _, err := a.s.SessionByDBSCID(ctx, dbscID)
 	if err != nil {
-		return nil, nil, mapStoreErr(err)
+		return nil, mapStoreErr(err)
 	}
-	return toPGSession(sess), toPGUser(u), nil
+	return toPGSession(sess), nil
 }
 
 func (a *passgateStoreAdapter) BindSessionDBSC(ctx context.Context, sessionID, alg string, pubKeyJWK []byte, _ time.Time, cookieTTL, idleTTL time.Duration) (string, *passgate.Session, error) {
@@ -291,6 +323,18 @@ func (a *passgateStoreAdapter) DeleteExpiredSessions(ctx context.Context, _ time
 	return 0, nil
 }
 
+func (a *passgateStoreAdapter) DeleteUserSessions(_ context.Context, _ int64) (int, error) {
+	return 0, nil
+}
+
+func (a *passgateStoreAdapter) SessionsByUser(_ context.Context, _ int64, _ time.Time) ([]*passgate.Session, error) {
+	return nil, nil
+}
+
+func (a *passgateStoreAdapter) SetSessionClient(_ context.Context, _, _, _ string) error {
+	return nil
+}
+
 var _ passgate.Store = (*passgateStoreAdapter)(nil)
 
 // passgateMailerAdapter sends passgate Email+OTP codes in the background using
@@ -300,7 +344,7 @@ type passgateMailerAdapter struct {
 }
 
 func (m *passgateMailerAdapter) SendCode(_ context.Context, code passgate.EmailCode) error {
-	msg := g2smail.Code{
+	mailCode := g2smail.Code{
 		To:      code.To,
 		Code:    code.Code,
 		Subject: "is your intergate sign-in code",
@@ -309,13 +353,20 @@ func (m *passgateMailerAdapter) SendCode(_ context.Context, code passgate.EmailC
 		TTL:     code.TTL,
 		Note:    "If you did not try to sign in, you can ignore this email: nobody can sign in without the code.",
 		Site:    m.srv.cfg.DashboardURL("/"),
-	}.Message()
+	}
+	if code.Purpose == passgate.PurposeStepUp {
+		mailCode.Subject = "is your intergate confirmation code"
+		mailCode.Heading = "Confirm your action"
+		mailCode.Intro = "Enter this code to confirm a sensitive change on intergate at " + m.srv.cfg.Domain() + "."
+		mailCode.Note = "If you did not request this confirmation, you can ignore this email and check your active sessions."
+	}
+	msg := mailCode.Message()
 	// Send in the background so the response time does not reveal whether an email was sent.
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), emailSendDeadline)
 		defer cancel()
 		if err := m.srv.mailer.Send(ctx, msg); err != nil {
-			m.srv.log.Error("send sign-in code", "to", code.To, "err", err)
+			m.srv.log.Error("send verification code", "to", code.To, "purpose", code.Purpose, "err", err)
 		}
 	}()
 	return nil

@@ -53,14 +53,15 @@ export const autofillAvailable = async () =>
   supported && Boolean(await PublicKeyCredential.isConditionalMediationAvailable?.().catch(() => false))
 
 // register creates a passkey for the signed-in user and saves it.
-export const register = async name => {
+export const register = async (name, { stepUpToken } = {}) => {
   const options = await api("POST", "/account/passkeys/options", {})
   const publicKey = options.publicKey
   publicKey.challenge = fromB64url(publicKey.challenge)
   publicKey.user.id = fromB64url(publicKey.user.id)
   publicKey.excludeCredentials = descriptors(publicKey.excludeCredentials)
   const credential = await navigator.credentials.create({ publicKey })
-  return api("POST", "/account/passkeys?name=" + encodeURIComponent(name || ""), credentialJSON(credential))
+  const headers = stepUpToken ? { "X-Step-Up-Token": stepUpToken } : undefined
+  return api("POST", "/account/passkeys?name=" + encodeURIComponent(name || ""), credentialJSON(credential), headers)
 }
 
 // stepUp asks for a fresh passkey assertion for the signed-in user and
