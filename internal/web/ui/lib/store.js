@@ -19,7 +19,14 @@ export const app = $reactive({
   loading: false,
   // A message after something was done: { kind: "ok" | "error", text }.
   toast: null,
+  // An open step-up verification prompt: { methods, resolve, reject }.
+  stepUp: null,
 })
+
+export const requestStepUp = (methods = ["passkey"]) =>
+  new Promise((resolve, reject) => {
+    app.stepUp = { methods, resolve, reject }
+  })
 
 // The pages the app draws itself, and what each one asks the API for as
 // it opens. A link anywhere else (an OAuth provider, a tunnel) is an

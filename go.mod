@@ -10,7 +10,7 @@ require (
 	github.com/go-jose/go-jose/v4 v4.1.4
 	github.com/go-webauthn/webauthn v0.18.2
 	github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808
-	github.com/jgermade/passgate v0.2.0
+	github.com/jgermade/passgate v0.3.0
 	github.com/mattn/go-isatty v0.0.24
 	github.com/pires/go-proxyproto v0.15.0
 	golang.org/x/crypto v0.58.0

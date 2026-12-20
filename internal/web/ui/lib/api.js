@@ -50,13 +50,8 @@ const send = async (method, path, body, extraHeaders) => {
     app.csrf = ""
   }
   if (response.status === 403 && data?.step_up_required && !extraHeaders?.["X-Step-Up-Token"]) {
-    const { stepUp, problem } = await import("@ui/lib/passkeys.js")
-    let token
-    try {
-      token = await stepUp()
-    } catch (err) {
-      throw new ApiError(403, { error: problem(err) || "Passkey confirmation cancelled." })
-    }
+    const { requestStepUp } = await import("@ui/lib/store.js")
+    const token = await requestStepUp(data.step_up_methods || ["passkey"])
     return send(method, path, body, { ...extraHeaders, "X-Step-Up-Token": token })
   }
   if (!response.ok) throw new ApiError(response.status, data)
