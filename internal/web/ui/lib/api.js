@@ -58,11 +58,11 @@ const send = async (method, path, body, extraHeaders) => {
   return data
 }
 
-export const api = async (method, path, body) => {
+export const api = async (method, path, body, extraHeaders) => {
   const early = method === "GET" && ahead.get(path)
   if (early) {
     ahead.delete(path)
     if (early.until > Date.now()) return early.response
   }
-  return send(method, path, body)
+  return send(method, path, body, extraHeaders)
 }
