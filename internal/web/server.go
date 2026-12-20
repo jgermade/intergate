@@ -110,7 +110,7 @@ type Server struct {
 }
 
 type cookieNames struct {
-	session, oauth, access, emailLogin, passkey, stepUp, setup, setupOwner string
+	session, oauth, access, emailLogin, passkey, stepUp, stepUpEmail, setup, setupOwner string
 }
 
 // SetClock overrides the clock used for DBSC challenges, step-up tokens,
@@ -167,14 +167,15 @@ func New(o Options) (*Server, error) {
 		prefix = "__Host-"
 	}
 	s.cookies = cookieNames{
-		session:    prefix + "intergate",
-		oauth:      prefix + "intergate-oauth",
-		access:     prefix + "intergate-access",
-		emailLogin: prefix + "intergate-email",
-		passkey:    prefix + "intergate-passkey",
-		stepUp:     prefix + "intergate-stepup",
-		setup:      prefix + "intergate-setup",
-		setupOwner: prefix + "intergate-setup-owner",
+		session:     prefix + "intergate",
+		oauth:       prefix + "intergate-oauth",
+		access:      prefix + "intergate-access",
+		emailLogin:  prefix + "intergate-email",
+		passkey:     prefix + "intergate-passkey",
+		stepUp:      prefix + "intergate-stepup",
+		stepUpEmail: prefix + "intergate-stepup-email",
+		setup:       prefix + "intergate-setup",
+		setupOwner:  prefix + "intergate-setup-owner",
 	}
 	pgCfg := passgate.DefaultConfig(s.cfg.DashboardURL(""), "intergate", o.Secret)
 	pgCfg.RPID = s.cfg.Domain()
@@ -195,6 +196,7 @@ func New(o Options) (*Server, error) {
 		pgCfg.EmailCodeTTL = ttl
 	}
 	pgCfg.DisablePasskeys = !s.cfg.PasskeysEnabled()
+	pgCfg.StepUpFactors = []passgate.Factor{passgate.FactorPasskey, passgate.FactorEmailOTP}
 	pgCfg.DBSCIncludeSite = false
 	pgCfg.DBSCAllowedRefreshInitiators = []string{"*." + s.cfg.Domain()}
 	pgCfg.DBSCRegisterPath = dbscRegisterPath
@@ -339,6 +341,8 @@ func (s *Server) routes() http.Handler {
 	if s.webauthn != nil {
 		mux.Handle("POST /api/auth/step-up/options", user(s.handleStepUpOptions))
 		mux.Handle("POST /api/auth/step-up", user(s.handleStepUp))
+		mux.Handle("POST /api/auth/step-up/email", user(s.withEmail(s.handleStepUpEmailStart)))
+		mux.Handle("POST /api/auth/step-up/email/verify", user(s.withEmail(s.handleStepUpEmailFinish)))
 		mux.Handle("POST /api/account/passkeys/options", user(s.handlePasskeyRegisterOptions))
 		mux.Handle("POST /api/account/passkeys", sensitive(s.handlePasskeyRegister))
 		mux.Handle("PATCH /api/account/passkeys/{id}", user(s.handleRenamePasskey))

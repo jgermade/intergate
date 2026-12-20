@@ -13,6 +13,7 @@
     Card,
     Button,
     Icon,
+    StepUpModal,
   ] = await C79.importAll([
     "@ui/lib/store.js",
     "@ui/views/setup.html",
@@ -25,6 +26,7 @@
     "@theme/components/card.html",
     "@theme/components/button.html",
     "@theme/components/icon.html",
+    "@ui/components/step-up-modal.html",
   ])
   // What the pages import as they open, fetched now (and kept, by jq79's
   // cache) so that changing page never waits on code, only on data.
@@ -124,3 +126,5 @@
   <span :if="version">{{ version }}</span>
   · SSH tunnels on *.{{ app.domain }}
 </footer>
+
+<StepUpModal />

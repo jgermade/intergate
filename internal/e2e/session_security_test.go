@@ -722,12 +722,44 @@ func TestPasskeyStepUpRequiredAndSessionRotation(t *testing.T) {
 		t.Fatalf("2nd passkey options: %d %s", resp.StatusCode, regOpts)
 	}
 	att := auth2.create(t, regOpts, "http://"+domain)
-	if resp, body := postJSON(t, b, "/api/account/passkeys?name=Second", att, newCSRF); resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), `"step_up_required":true`) {
+	if resp, body := postJSON(t, b, "/api/account/passkeys?name=Second", att, newCSRF); resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), `"step_up_required":true`) || !strings.Contains(string(body), `"email"`) {
 		t.Fatalf("2nd passkey without step-up: %d %s", resp.StatusCode, body)
 	}
 	tokPasskey, newCSRF := h.stepUp(b, auth)
-	if resp, body := sendWithHeaders(t, b, "POST", "/api/account/passkeys?name=Second", att, newCSRF, map[string]string{"X-Step-Up-Token": tokPasskey}); resp.StatusCode != http.StatusOK {
+	resp, body = sendWithHeaders(t, b, "POST", "/api/account/passkeys?name=Second", att, newCSRF, map[string]string{"X-Step-Up-Token": tokPasskey})
+	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("2nd passkey with step-up: %d %s", resp.StatusCode, body)
+	}
+	if csrf := resp.Header.Get("X-CSRF-Token"); csrf != "" {
+		newCSRF = csrf
+	}
+
+	// Adding a 3rd passkey from a device without an existing passkey works via
+	// the email confirmation code step-up fallback.
+	auth3 := newSoftAuthenticator(t)
+	resp, regOpts3 := postJSON(t, b, "/api/account/passkeys/options", nil, newCSRF)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("3rd passkey options: %d %s", resp.StatusCode, regOpts3)
+	}
+	att3 := auth3.create(t, regOpts3, "http://"+domain)
+	if resp, body := send(t, b, "POST", "/api/auth/step-up/email", map[string]any{}, newCSRF); resp.StatusCode != http.StatusOK {
+		t.Fatalf("start email step-up: %d %s", resp.StatusCode, body)
+	}
+	stepCode := h.mail.code(t, "admin@example.com")
+	resp, body = send(t, b, "POST", "/api/auth/step-up/email/verify", map[string]any{"code": stepCode}, newCSRF)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("verify email step-up: %d %s", resp.StatusCode, body)
+	}
+	var emailStepRes struct {
+		Token string `json:"step_up_token"`
+		CSRF  string `json:"csrf"`
+	}
+	if err := json.Unmarshal([]byte(body), &emailStepRes); err != nil || emailStepRes.Token == "" || emailStepRes.CSRF == "" {
+		t.Fatalf("email step-up response: %s (%v)", body, err)
+	}
+	newCSRF = emailStepRes.CSRF
+	if resp, body := sendWithHeaders(t, b, "POST", "/api/account/passkeys?name=Third", att3, newCSRF, map[string]string{"X-Step-Up-Token": emailStepRes.Token}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("3rd passkey with email step-up: %d %s", resp.StatusCode, body)
 	}
 
 	// Expired step-up token is rejected.

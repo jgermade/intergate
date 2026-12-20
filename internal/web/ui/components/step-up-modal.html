@@ -1,0 +1,131 @@
+<script :setup>
+  // Step-up verification modal: triggered automatically by api.js when a
+  // sensitive action returns 403 step_up_required. Offers passkey verification
+  // (with a fresh user gesture) and, when email delivery is configured, an
+  // email confirmation code fallback for devices without an existing passkey.
+  const [
+    { app },
+    { api, ApiError },
+    { supported, stepUp, problem },
+    Alert,
+    Button,
+    Modal,
+    OtpInput,
+  ] = await C79.importAll([
+    "@ui/lib/store.js",
+    "@ui/lib/api.js",
+    "@ui/lib/passkeys.js",
+    "@theme/components/alert.html",
+    "@theme/components/button.html",
+    "@theme/components/modal.html",
+    "@theme/components/otp-input.html",
+  ])
+
+  let mode = "choose" // "choose" | "email"
+  let busy = false
+  let error = ""
+  let sentTo = ""
+  let code = ""
+
+  $: open = Boolean(app.stepUp)
+  $: methods = app.stepUp?.methods || []
+  $: canPasskey = supported && methods.includes("passkey")
+  $: canEmail = methods.includes("email")
+
+  const reset = () => {
+    mode = "choose"
+    busy = false
+    error = ""
+    sentTo = ""
+    code = ""
+  }
+
+  const finish = token => {
+    const pending = app.stepUp
+    app.stepUp = null
+    reset()
+    pending?.resolve(token)
+  }
+
+  const cancel = () => {
+    const pending = app.stepUp
+    if (!pending) return
+    app.stepUp = null
+    reset()
+    pending.reject(new ApiError(403, { error: "Verification cancelled." }))
+  }
+
+  const verifyPasskey = async () => {
+    busy = true
+    error = ""
+    try {
+      const token = await stepUp()
+      finish(token)
+    } catch (err) {
+      error = problem(err) || "Passkey confirmation cancelled."
+      busy = false
+    }
+  }
+
+  const sendEmailCode = async () => {
+    busy = true
+    error = ""
+    code = ""
+    try {
+      const res = await api("POST", "/auth/step-up/email", {})
+      sentTo = res.email || app.user?.email || ""
+      mode = "email"
+    } catch (err) {
+      error = err.message || "Could not send a confirmation code."
+    }
+    busy = false
+  }
+
+  const verifyEmailCode = async () => {
+    if (busy || !code.trim()) return
+    busy = true
+    error = ""
+    try {
+      const res = await api("POST", "/auth/step-up/email/verify", { code })
+      finish(res.step_up_token)
+    } catch (err) {
+      error = err.message || "That code is not right."
+      if (err.body?.expired) {
+        code = ""
+        mode = "choose"
+      }
+      busy = false
+    }
+  }
+</script>
+
+<Modal :open="open" size="sm" title="Confirm it's you" @close="cancel" @closed="reset">
+  <div :if="mode === 'email'">
+    <p class="muted">We sent a 6-digit confirmation code to <strong>{{ sentTo }}</strong>.</p>
+    <form id="step-up-email-form" class="form" @submit.prevent="verifyEmailCode">
+      <label>Code
+        <OtpInput :model="code" group="3" :invalid="!!error" autofocus @complete="verifyEmailCode()" />
+      </label>
+    </form>
+    <p class="small muted">Didn’t get it?
+      <button type="button" class="link" :disabled="busy" @click="sendEmailCode">Send a new code</button><span :if="canPasskey"> ·
+      <button type="button" class="link" :disabled="busy" @click="mode = 'choose'; error = ''">Use a passkey instead</button></span>.
+    </p>
+    <Alert :if="error" tone="bad" flush>{{ error }}</Alert>
+  </div>
+
+  <div :else>
+    <p class="muted">Confirm your identity to continue with this sensitive action.</p>
+    <Alert :if="error" tone="bad" flush>{{ error }}</Alert>
+    <div class="providers">
+      <Button :if="canPasskey" block icon="passkey" :disabled="busy" @click="verifyPasskey">Confirm with passkey</Button>
+      <Button :if="canEmail" block :variant="canPasskey ? 'secondary' : 'primary'" :disabled="busy" @click="sendEmailCode">Email me a confirmation code</Button>
+    </div>
+    <p :if="!canPasskey && !canEmail" class="muted small">Passkeys are not supported in this browser and email delivery is not configured.</p>
+  </div>
+
+  <template :slot.foot>
+    <Button variant="secondary" @click="cancel">Cancel</Button>
+    <Button :if="mode === 'email'" type="submit" form="step-up-email-form" :disabled="busy">Confirm</Button>
+  </template>
+</Modal>
