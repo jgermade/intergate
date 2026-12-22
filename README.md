@@ -71,6 +71,54 @@ ssh -p 2222 -R 80:localhost:3000 gate.example.com
 A new connection for a subdomain replaces the previous one, so reconnecting
 (e.g. with `autossh -M 0`) takes over at once.
 
+
+### Renew protected-tunnel access without navigating away
+
+Navigations still follow the normal sign-in redirect. A browser application
+behind a protected tunnel can opt into a machine-readable access challenge
+on its **same-origin GET or HEAD** requests with `X-Intergate-Renew: 1`.
+Intergate strips this reserved header before forwarding the request. If
+access has expired, Intergate returns HTTP 401 instead of a cross-origin
+redirect and does not send the request to the backend. A GET response has
+this JSON shape (GET):
+
+```json
+{"code":"intergate_access_required","renew_url":"https://gate.example.com/__intergate/renew"}
+```
+
+For HEAD, `X-Intergate-Access-Required: 1` and
+`X-Intergate-Renew-URL` carry the same challenge without a body.
+
+The app may renew access without discarding the page:
+
+1. Verify the advertised URL is the expected HTTPS dashboard origin (the
+   tunnel's host with exactly one leading DNS label removed, same port)
+   with path `/__intergate/renew`, no credentials, query, or fragment.
+   With a bounded request, POST an empty JSON object (`{}`) there with
+   `Content-Type: application/json`, `credentials: "include"`, CORS and
+   redirects disabled. The browser sends the dashboard cookie and, on
+   supporting browsers, can perform its existing DBSC refresh. Intergate
+   only enables credentialed CORS for that single endpoint and an exact
+   registered, live, protected tunnel origin. The authenticated user must
+   still have access to that particular tunnel.
+2. On HTTP 200, take the response's `{ "token": "…" }`. POST it as JSON
+   to the **tunnel's own** `/__intergate/renew` path using same-origin
+   credentials. The grant is separately signed, scoped to this tunnel,
+   single use, valid for at most two minutes, and should be kept only in
+   memory, not in a URL or persistent storage. HTTP 204 sets the ordinary
+   host-only, HttpOnly access cookie. The exchange rechecks session and
+   tunnel permission; expiration is bounded by the existing short cookie,
+   session ceilings, and issuance time.
+3. After successful exchange, retry the original safe read once. Coalesce
+   concurrent renewals and stop on authentication/permission failure. Do
+   not follow or replay writes automatically. If the dashboard session
+   cannot be verified, offer normal sign-in through a top-level navigation.
+
+The API handshake does not disable DBSC, lengthen cookie lifetimes, or expose
+any other dashboard API by CORS. An app with a strict CSP must allow only
+its configured dashboard renewal URL in `connect-src`. If renewal is not
+supported by the deployed version, keep the normal navigation fallback.
+
 ### TCP ports
 
 With `tcp.ports` in the configuration, a subdomain can also have raw TCP
@@ -702,7 +750,9 @@ auth:
   capped by the session's idle and absolute ceilings) host-only, `HttpOnly`
   cookie tied to the dashboard session. For DBSC-bound sessions, when it
   expires the browser returns to `/tunnel-auth` on the dashboard (triggering a
-  transparent DBSC refresh); for non-DBSC sessions, active tunnel traffic
+  transparent DBSC refresh), or an opted-in browser API can use the
+  narrowly scoped renewal handshake described above while the dashboard
+  session is verified. For non-DBSC sessions, active tunnel traffic
   slides the access cookie up to the absolute ceiling. Signing out or failing
   DBSC verification revokes access to every tunnel immediately. intergate's
   cookies are stripped before requests reach the app. Signed-in users who may not open a tunnel see it as offline.

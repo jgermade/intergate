@@ -106,6 +106,10 @@ func truncate(s string, n int) string {
 }
 
 func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request, name string) {
+	if r.URL.Path == renewPath {
+		s.handleRenewalExchange(w, r, name)
+		return
+	}
 	if r.URL.Path == authPath {
 		s.handleTunnelAuthCallback(w, r, name)
 		return
@@ -124,6 +128,10 @@ func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request, name string
 	if access := t.Access(); access != store.AccessPublic {
 		user := s.tunnelVisitor(w, r, name)
 		if user == nil {
+			if (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.Header.Get(renewHeader) == "1" {
+				s.announceRenewal(w)
+				return
+			}
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				s.renderTunnelError(w, http.StatusUnauthorized, "Sign in required",
 					"Open "+s.cfg.TunnelURL(name)+" in your browser to sign in.")
@@ -140,7 +148,9 @@ func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request, name string
 		}
 	}
 
-	// The service behind the tunnel must never see intergate's cookies.
+	// The service behind the tunnel must never see intergate's cookies
+	// or its reserved opt-in renewal header.
+	r.Header.Del(renewHeader)
 	stripCookies(r, s.cookies.access, s.cookies.session, s.cookies.oauth, s.cookies.emailLogin, s.cookies.passkey, s.cookies.stepUp, s.cookies.setup, s.cookies.setupOwner)
 	t.CountRequest()
 	ctx := tunnel.WithOrigin(r.Context(), r.RemoteAddr)
@@ -296,6 +306,11 @@ func (s *Server) handleTunnelAuthCallback(w http.ResponseWriter, r *http.Request
 		s.renderTunnelError(w, http.StatusUnauthorized, "Signed out", "Your session has ended. Please sign in again.")
 		return
 	}
+	s.setAccessCookie(w, name, sess.ID, s.accessExpiry(sess))
+	http.Redirect(w, r, localPath(r.URL.Query().Get("rd")), http.StatusFound)
+}
+
+func (s *Server) accessExpiry(sess *store.Session) time.Time {
 	exp := s.now().Add(s.cfg.Auth.EffectiveSessionCookieTTL())
 	if maxAccessTTL < s.cfg.Auth.EffectiveSessionCookieTTL() {
 		exp = s.now().Add(maxAccessTTL)
@@ -309,8 +324,11 @@ func (s *Server) handleTunnelAuthCallback(w http.ResponseWriter, r *http.Request
 	if !sess.DeviceBound() && sess.ExpiresAt.Before(exp) {
 		exp = sess.ExpiresAt
 	}
-	s.setCookie(w, s.cookies.access, s.signer.signUntil("access", accessGrant{Host: name, SessionID: sess.ID}, exp), exp)
-	http.Redirect(w, r, localPath(r.URL.Query().Get("rd")), http.StatusFound)
+	return exp
+}
+
+func (s *Server) setAccessCookie(w http.ResponseWriter, name, sessionID string, exp time.Time) {
+	s.setCookie(w, s.cookies.access, s.signer.signUntil("access", accessGrant{Host: name, SessionID: sessionID}, exp), exp)
 }
 
 // renderTunnelError writes a self-contained error page on a tunnel host.
