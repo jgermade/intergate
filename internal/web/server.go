@@ -381,7 +381,14 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("DELETE /api/admin/dns", admin(s.dnsAvailable(s.dnsOwner(s.requireStepUp(s.handleAdminDNSDelete)))))
 	mux.Handle("POST /api/admin/dns/retry", admin(s.dnsAvailable(s.dnsOwner(s.handleAdminDNSRetry))))
 
-	return s.securityHeaders(s.withSession(mux))
+	normal := s.withSession(mux)
+	return s.securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == renewPath {
+			s.serveDashboardRenewal(w, r)
+			return
+		}
+		normal.ServeHTTP(w, r)
+	}))
 }
 
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
