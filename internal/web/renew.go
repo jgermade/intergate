@@ -34,6 +34,7 @@ type renewalToken struct {
 }
 
 func (s *Server) announceRenewal(w http.ResponseWriter) {
+	renewHeaders(w)
 	// No underlying request was sent. The caller must renew access and only
 	// then decide whether to retry a safe read.
 	renewURL := s.cfg.DashboardURL(renewPath)
@@ -68,6 +69,7 @@ func renewHeaders(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 }
 
 func renewJSON(w http.ResponseWriter, r *http.Request, dst any) bool {

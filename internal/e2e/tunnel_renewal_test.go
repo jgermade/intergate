@@ -121,6 +121,8 @@ func TestProtectedTunnelAPIRenewalRequiresDBSCRefreshAndNoReplay(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("Location") != "" ||
 		resp.Header.Get("Cache-Control") != "no-store" ||
+		resp.Header.Get("Referrer-Policy") != "no-referrer" ||
+		resp.Header.Get("X-Content-Type-Options") != "nosniff" ||
 		json.Unmarshal([]byte(body), &challenge) != nil ||
 		challenge.Code != "intergate_access_required" || challenge.RenewURL != "http://"+domain+renewPath {
 		t.Fatalf("API challenge: %d %s", resp.StatusCode, body)
