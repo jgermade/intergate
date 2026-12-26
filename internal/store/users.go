@@ -799,6 +799,16 @@ func (s *Store) ExtendUnboundSession(ctx context.Context, id string, cookieTTL, 
 	return fromUnix(outExp), true, nil
 }
 
+// CapUnboundSessions leaves the sessions that are not bound to their device
+// at most ttl from now, for when their lifetime is made shorter.
+func (s *Store) CapUnboundSessions(ctx context.Context, ttl time.Duration) error {
+	limit := unix(s.now().Truncate(time.Second).Add(ttl))
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE sessions SET expires_at = ?
+		WHERE dbsc_public_key IS NULL AND expires_at > ?`, limit, limit)
+	return err
+}
+
 // TouchSessionIdle slides a session's inactivity deadline up to its
 // absolute expiration, without extending its short-lived cookie expiry.
 func (s *Store) TouchSessionIdle(ctx context.Context, id string, idleTTL time.Duration) error {

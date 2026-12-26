@@ -52,6 +52,8 @@ auth:
   session_ttl: 168h
   # Short-lived session cookie (5m-10m), refreshed automatically by DBSC
   # browsers; idle and absolute ceilings apply to all sessions.
+  # Owners can choose a longer time (1, 12 or 24 hours) for browsers
+  # without DBSC in the dashboard: Admin, Sessions.
   # session_cookie_ttl: 10m
   # session_idle_ttl: 1h
   # session_max_ttl: 12h

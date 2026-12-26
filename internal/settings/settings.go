@@ -2,7 +2,8 @@
 // the configuration file: email delivery, with its SMTP password sealed
 // with the data directory's secret key or read from the environment or a
 // file, and the setup that asks for it, opened by a one-time link; and the
-// DNS provider of the wildcard certificate, its secrets sealed too.
+// DNS provider of the wildcard certificate, its secrets sealed too; and how
+// long sessions that are not bound to their device last.
 //
 // The configuration file wins: with auth.email (or dns) in it, what is set
 // up here is ignored.
@@ -25,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jgermade/intergate/internal/config"
 	g2smail "github.com/jgermade/intergate/internal/mail"
@@ -116,6 +118,8 @@ type Settings struct {
 	mu    sync.RWMutex
 	email *Email
 	dns   *DNS
+	// unbound is UnboundTTL as chosen in the dashboard, or 0.
+	unbound time.Duration
 	// dnsAEAD seals the DNS provider's secrets.
 	dnsAEAD cipher.AEAD
 
@@ -136,6 +140,9 @@ func Open(ctx context.Context, cfg *config.Config, st *store.Store, secret []byt
 	}
 	s := &Settings{cfg: cfg, store: st, aead: aead, dnsAEAD: dnsAEAD, CheckSMTP: g2smail.Check}
 	if err := s.loadDNS(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.loadSessions(ctx); err != nil {
 		return nil, err
 	}
 	raw, err := st.Setting(ctx, emailKey)

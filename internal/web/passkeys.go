@@ -199,7 +199,7 @@ func (s *Server) handlePasskeyRegister(w http.ResponseWriter, r *http.Request) {
 	oldID := a.Session.ID
 	if newToken, rotated, err := s.store.RotateSession(
 		r.Context(), oldID,
-		s.cfg.Auth.EffectiveSessionCookieTTL(),
+		s.sessionTTL(a.Session),
 		s.cfg.Auth.EffectiveSessionIdleTTL(),
 	); err == nil {
 		s.setCookie(w, s.cookies.session, newToken, rotated.ExpiresAt)

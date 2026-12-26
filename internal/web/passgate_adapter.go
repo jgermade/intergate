@@ -17,6 +17,8 @@ import (
 // passkeys.
 type passgateStoreAdapter struct {
 	s *store.Store
+	// unboundTTL is Settings.UnboundTTL.
+	unboundTTL func() time.Duration
 }
 
 func toPGUser(u *store.User) *passgate.User {
@@ -247,8 +249,15 @@ func (a *passgateStoreAdapter) DeleteUserCredentials(_ context.Context, _ int64)
 
 // --- passgate.SessionStore ---
 
+// unbound is how long a session that is not bound to its device lasts,
+// which passgate's cookieTTL, 10 minutes at most, can't say.
+func (a *passgateStoreAdapter) unbound(cookieTTL time.Duration) time.Duration {
+	return max(cookieTTL, a.unboundTTL())
+}
+
 func (a *passgateStoreAdapter) CreateSession(ctx context.Context, userID int64, _ time.Time, cookieTTL, idleTTL, maxTTL time.Duration, _ bool) (string, *passgate.Session, error) {
-	tok, sess, err := a.s.CreateSessionWithLimits(ctx, userID, cookieTTL, idleTTL, maxTTL)
+	// Until the browser binds it to the device.
+	tok, sess, err := a.s.CreateSessionWithLimits(ctx, userID, a.unbound(cookieTTL), idleTTL, maxTTL)
 	if err != nil {
 		return "", nil, mapStoreErr(err)
 	}
@@ -296,6 +305,13 @@ func (a *passgateStoreAdapter) RefreshSessionDBSC(ctx context.Context, sessionID
 }
 
 func (a *passgateStoreAdapter) RotateSession(ctx context.Context, oldSessionID string, _ time.Time, cookieTTL, idleTTL time.Duration) (string, *passgate.Session, error) {
+	old, _, err := a.s.SessionByID(ctx, oldSessionID)
+	if err != nil {
+		return "", nil, mapStoreErr(err)
+	}
+	if !old.DeviceBound() {
+		cookieTTL = a.unbound(cookieTTL)
+	}
 	tok, sess, err := a.s.RotateSession(ctx, oldSessionID, cookieTTL, idleTTL)
 	if err != nil {
 		return "", nil, mapStoreErr(err)
@@ -304,7 +320,7 @@ func (a *passgateStoreAdapter) RotateSession(ctx context.Context, oldSessionID s
 }
 
 func (a *passgateStoreAdapter) ExtendUnboundSession(ctx context.Context, sessionID string, _ time.Time, cookieTTL, idleTTL time.Duration) (time.Time, bool, error) {
-	exp, ok, err := a.s.ExtendUnboundSession(ctx, sessionID, cookieTTL, idleTTL)
+	exp, ok, err := a.s.ExtendUnboundSession(ctx, sessionID, a.unbound(cookieTTL), idleTTL)
 	return exp, ok, mapStoreErr(err)
 }
 
