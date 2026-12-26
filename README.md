@@ -704,8 +704,8 @@ auth:
   are only accepted from the dashboard's exact origin; challenges are single
   use. Once an account has at least one passkey registered, sensitive actions
   (adding or deleting passkeys, inviting guests or managing users, creating,
-  changing or deleting subdomains, SSH keys or ports, and changing SMTP or DNS
-  settings) require a recent (2 min), single-use, user-verified passkey
+  changing or deleting subdomains, SSH keys or ports, and changing SMTP, DNS
+  or session settings) require a recent (2 min), single-use, user-verified passkey
   step-up assertion. Every passkey registration or step-up rotates the session
   ID, cookie token and CSRF token.
 - **Dashboard and device-bound sessions (DBSC):** server-side sessions (only a
@@ -734,6 +734,11 @@ auth:
     Browsers without DBSC slide the short cookie while active (so active users
     are not signed out every 10 minutes), expire after `session_cookie_ttl` of
     inactivity, and still enforce the `session_max_ttl` absolute ceiling.
+    Owners can let them stay signed in for longer without use from the Admin
+    page's **Sessions** tab: 1, 12 or 24 hours, as far as `session_idle_ttl`
+    allows. A cookie stolen from such a browser then works for that long too.
+    A shorter time applies at once to those signed in; bound sessions do not
+    change.
   - **What this protects — and what it does not:** copying a DBSC-bound session
     cookie to another machine cannot renew the session once the 5–10 min cookie
     expires, and passkey step-up blocks sensitive changes even within that
@@ -747,6 +752,7 @@ auth:
     not registered a passkey yet.
 - **Protected tunnels:** the dashboard issues a short-lived, single-use,
   host-bound token that the tunnel host exchanges for a short-lived (5–10 min,
+  or the time chosen for sessions without DBSC, 12 hours at most; always
   capped by the session's idle and absolute ceilings) host-only, `HttpOnly`
   cookie tied to the dashboard session. For DBSC-bound sessions, when it
   expires the browser returns to `/tunnel-auth` on the dashboard (triggering a

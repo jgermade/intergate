@@ -281,7 +281,8 @@ type AuthConfig struct {
 	// SessionCookieTTL is the lifetime of the short-lived session cookie
 	// (5m to 10m; default 10m). DBSC-capable browsers refresh it by proving
 	// possession of their device-bound key; other browsers sign in again
-	// when it expires.
+	// after this long without use, or the longer time chosen in the Admin
+	// page (see settings.UnboundTTL).
 	SessionCookieTTL time.Duration `yaml:"session_cookie_ttl"`
 	// SessionIdleTTL ends a session after this much inactivity (default 24h).
 	SessionIdleTTL time.Duration `yaml:"session_idle_ttl"`

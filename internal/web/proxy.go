@@ -213,19 +213,12 @@ func (s *Server) tunnelVisitor(w http.ResponseWriter, r *http.Request, name stri
 		return nil
 	}
 	idleTTL := s.cfg.Auth.EffectiveSessionIdleTTL()
-	cookieTTL := s.cfg.Auth.EffectiveSessionCookieTTL()
 	now := s.now()
-	if !sess.DeviceBound() && sess.ExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.ExpiresAt.Sub(now) < cookieTTL/2 {
-		if newExp, updated, err := s.store.ExtendUnboundSession(r.Context(), sess.ID, cookieTTL, idleTTL); err != nil {
-			s.log.Warn("extend unbound tunnel session", "err", err)
-		} else if updated {
-			if maxAccessTTL < cookieTTL {
-				if lim := now.Add(maxAccessTTL); lim.Before(newExp) {
-					newExp = lim
-				}
-			}
-			s.setCookie(w, s.cookies.access, s.signer.signUntil("access", accessGrant{Host: name, SessionID: sess.ID}, newExp), newExp)
+	if newExp, ok := s.extendUnbound(r.Context(), sess); ok {
+		if lim := now.Add(maxAccessTTL); lim.Before(newExp) {
+			newExp = lim
 		}
+		s.setAccessCookie(w, name, sess.ID, newExp)
 	} else if sess.IdleExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.IdleExpiresAt.Sub(now) < idleTTL-time.Minute {
 		if err := s.store.TouchSessionIdle(r.Context(), sess.ID, idleTTL); err != nil {
 			s.log.Warn("touch tunnel session idle", "err", err)
@@ -311,10 +304,7 @@ func (s *Server) handleTunnelAuthCallback(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) accessExpiry(sess *store.Session) time.Time {
-	exp := s.now().Add(s.cfg.Auth.EffectiveSessionCookieTTL())
-	if maxAccessTTL < s.cfg.Auth.EffectiveSessionCookieTTL() {
-		exp = s.now().Add(maxAccessTTL)
-	}
+	exp := s.now().Add(min(s.sessionTTL(sess), maxAccessTTL))
 	if sess.IdleExpiresAt.Before(exp) {
 		exp = sess.IdleExpiresAt
 	}

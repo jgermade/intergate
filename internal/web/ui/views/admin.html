@@ -1,11 +1,11 @@
 <script :setup>
   // For administrators: every subdomain with its tunnel, every account, the
-  // SMTP relay and the DNS provider of the wildcard certificate, which
-  // owners can change.
+  // SMTP relay, how long sessions last and the DNS provider of the wildcard
+  // certificate, which owners can change.
   const [
     { app, query, toast },
     { api },
-    { ago, date, plural },
+    { ago, date, duration, plural },
     StatusBadge,
     AccessBadge,
     Alert,
@@ -44,9 +44,9 @@
 
   document.title = "Admin · intergate"
 
-  // Which tab shows: users, subdomains, relay or dns (?tab=, from the
+  // Which tab shows: users, subdomains, relay, sessions or dns (?tab=, from the
   // banner that asks for a DNS provider).
-  let tab = ["subdomains", "relay"].includes(query("tab")) || (query("tab") === "dns" && app.wildcard) ? query("tab") : "users"
+  let tab = ["subdomains", "relay", "sessions"].includes(query("tab")) || (query("tab") === "dns" && app.wildcard) ? query("tab") : "users"
   let subdomains = []
   let users = []
   const load = async () => {
@@ -62,6 +62,7 @@
     { value: "users", label: "Users", count: users.length },
     { value: "subdomains", label: "Subdomains", count: subdomains.length, extra: online ? online + " online" : "" },
     { value: "relay", label: "SMTP relay", short: "SMTP" },
+    { value: "sessions", label: "Sessions" },
     ...(app.wildcard ? [{ value: "dns", label: "DNS" }] : []),
   ]
   // How much of tcp.ports the subdomains hold.
@@ -265,6 +266,32 @@
     await api("DELETE", "/admin/email/pending").catch(() => {})
     relayError = ""
     await loadRelay()
+  }
+
+  // How long sessions last unused in browsers that can't bind them to the
+  // device. `lifetime` is the choice in the form, saved with its button.
+  let sessions = { choices: [] }
+  let lifetime = 0
+  let sessionsBusy = false
+  const showSessions = view => {
+    sessions = view
+    lifetime = view.unbound_minutes
+  }
+  try {
+    showSessions(await api("GET", "/admin/sessions"))
+  } catch (e) {
+    toast(e.message, "error")
+  }
+  $: lifetimeItems = sessions.choices.map((minutes, i) => ({ value: minutes, label: duration(minutes) + (i ? "" : " (default)") }))
+  const saveSessions = async () => {
+    sessionsBusy = true
+    try {
+      showSessions(await api("PUT", "/admin/sessions", { unbound_minutes: lifetime }))
+      toast(`Sessions now last ${duration(sessions.unbound_minutes)} without use.`)
+    } catch (e) {
+      toast(e.message, "error")
+    }
+    sessionsBusy = false
   }
 
   // The DNS provider: through it, one wildcard certificate for the domain
@@ -551,6 +578,24 @@
 
   <div :else class="actions">
     <Button @click="editRelay">{{ relay.source ? "Change the SMTP relay" : "Set up an SMTP relay" }}</Button>
+  </div>
+</Card></div>
+
+<div :elseif="tab === 'sessions'" role="tabpanel" aria-label="Sessions"><Card title="Sessions">
+  <p :if="!sessions.choices.length" class="muted">How long sessions last could not be loaded.</p>
+  <div :else>
+    <p class="muted intro">How long people stay signed in without using intergate, in browsers that can’t bind the session to the device, like Firefox and Safari.</p>
+    <p class="hint">Sessions bound to their device last {{ duration(sessions.idle_minutes) }} without use. Everyone signs in again after {{ duration(sessions.max_minutes) }}, in any case. Both limits are the configuration file’s (<code>auth.session_idle_ttl</code>, <code>auth.session_max_ttl</code>).</p>
+    <form :if="sessions.editable" class="form" @submit.prevent="saveSessions">
+      <label>Stay signed in without use for
+        <Select name="lifetime" :model="lifetime" :items="lifetimeItems" />
+      </label>
+      <p class="hint">Longer is more comfortable; shorter leaves less time to whoever gets hold of an unlocked device or its cookies. A shorter time also applies at once to those signed in.</p>
+      <div class="actions">
+        <Button type="submit" :disabled="sessionsBusy || lifetime === sessions.unbound_minutes">Save</Button>
+      </div>
+    </form>
+    <p :else><strong>{{ duration(sessions.unbound_minutes) }}</strong> <span class="hint">Only owners can change it.</span></p>
   </div>
 </Card></div>
 

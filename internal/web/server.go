@@ -203,7 +203,7 @@ func New(o Options) (*Server, error) {
 	pgCfg.DBSCRefreshPath = dbscRefreshPath
 	pg, err := passgate.New(
 		pgCfg,
-		&passgateStoreAdapter{s: s.store},
+		&passgateStoreAdapter{s: s.store, unboundTTL: s.settings.UnboundTTL},
 		&passgateMailerAdapter{srv: s},
 		passgate.WithClock(func() time.Time { return s.now() }),
 		passgate.WithLogger(s.log),
@@ -376,6 +376,8 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("POST /api/admin/email", admin(s.relayOwner(s.requireStepUp(s.handleAdminRelayChange))))
 	mux.Handle("POST /api/admin/email/confirm", admin(s.relayOwner(s.requireStepUp(s.handleAdminRelayConfirm))))
 	mux.Handle("DELETE /api/admin/email/pending", admin(s.relayOwner(s.handleAdminRelayCancel)))
+	mux.Handle("GET /api/admin/sessions", admin(s.handleAdminSessions))
+	mux.Handle("PUT /api/admin/sessions", admin(s.sessionsOwner(s.requireStepUp(s.handleAdminSessionsChange))))
 	mux.Handle("GET /api/admin/dns", admin(s.dnsAvailable(s.handleAdminDNS)))
 	mux.Handle("PUT /api/admin/dns", admin(s.dnsAvailable(s.dnsOwner(s.requireStepUp(s.handleAdminDNSChange)))))
 	mux.Handle("DELETE /api/admin/dns", admin(s.dnsAvailable(s.dnsOwner(s.requireStepUp(s.handleAdminDNSDelete)))))
@@ -449,6 +451,11 @@ func (s *Server) withSession(next http.Handler) http.Handler {
 						s.pageError(w, r, http.StatusInternalServerError, msgInternal)
 					}
 					return
+				}
+				if !pgSess.CookieExtended {
+					if exp, ok := s.extendUnbound(r.Context(), toStoreSession(pgSess)); ok {
+						pgSess.ExpiresAt, pgSess.CookieExtended = exp, true
+					}
 				}
 				if pgSess.CookieExtended {
 					s.setCookie(w, s.cookies.session, c.Value, pgSess.ExpiresAt)

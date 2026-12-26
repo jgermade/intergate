@@ -30,3 +30,10 @@ export const bytes = n => {
 }
 
 export const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`
+
+// A whole number of minutes, in the largest unit that fits: "12 hours".
+// Days start at two, so a day reads "24 hours".
+export const duration = minutes =>
+  minutes % 1440 === 0 && minutes > 1440 ? plural(minutes / 1440, "day")
+    : minutes % 60 === 0 && minutes ? plural(minutes / 60, "hour")
+    : plural(minutes, "minute")
