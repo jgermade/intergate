@@ -3,6 +3,7 @@ package e2e
 import (
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -133,6 +134,15 @@ func TestUnboundLifetimeLeavesBoundSessions(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || cookieAge(resp, "intergate") != 600 {
 		t.Fatalf("bind: %d %s %v", resp.StatusCode, body, resp.Cookies())
 	}
+	// The Account page tells one from the other.
+	if _, body := send(t, b, "GET", "/api/account", nil, ""); !strings.Contains(body, `"session":{"bound":true,"idle_minutes":1440}`) {
+		t.Errorf("bound session in the account: %s", body)
+	}
+	h.setLifetime(owner, 60)
+	if _, body := send(t, owner, "GET", "/api/account", nil, ""); !strings.Contains(body, `"session":{"bound":false,"idle_minutes":60}`) {
+		t.Errorf("unbound session in the account: %s", body)
+	}
+	h.setLifetime(owner, 1440)
 	// Registering a passkey and a step-up rotate it, and keep it short.
 	auth := newSoftAuthenticator(t)
 	h.registerPasskey(b, auth)

@@ -738,7 +738,7 @@ auth:
     page's **Sessions** tab: 1, 12 or 24 hours, as far as `session_idle_ttl`
     allows. A cookie stolen from such a browser then works for that long too.
     A shorter time applies at once to those signed in; bound sessions do not
-    change.
+    change. The Account page tells whether the session it is open in is bound.
   - **What this protects — and what it does not:** copying a DBSC-bound session
     cookie to another machine cannot renew the session once the 5–10 min cookie
     expires, and passkey step-up blocks sensitive changes even within that

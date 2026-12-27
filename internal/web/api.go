@@ -504,7 +504,8 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, "list account keys", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"passkeys": keys, "keys": accountKeys, "keys_limit": manage.KeysPerAccount})
+	writeJSON(w, http.StatusOK, map[string]any{"passkeys": keys, "keys": accountKeys, "keys_limit": manage.KeysPerAccount,
+		"session": s.sessionView(currentAuth(r).Session)})
 }
 
 func (s *Server) handleAdminSubdomains(w http.ResponseWriter, r *http.Request) {
