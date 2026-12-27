@@ -48,6 +48,21 @@ func (s *Server) extendUnbound(ctx context.Context, sess *store.Session) (time.T
 	return exp, updated
 }
 
+// sessionView tells the Account page about the session it is open in.
+type sessionView struct {
+	// Bound tells whether the browser bound it to the device (DBSC).
+	Bound bool `json:"bound"`
+	// Idle is how long it lasts without use, in minutes.
+	Idle int `json:"idle_minutes"`
+}
+
+func (s *Server) sessionView(sess *store.Session) sessionView {
+	if sess.DeviceBound() {
+		return sessionView{Bound: true, Idle: minutes(s.cfg.Auth.EffectiveSessionIdleTTL())}
+	}
+	return sessionView{Idle: minutes(s.settings.UnboundTTL())}
+}
+
 // sessionsView is how long sessions last, in minutes.
 type sessionsView struct {
 	Unbound int   `json:"unbound_minutes"`

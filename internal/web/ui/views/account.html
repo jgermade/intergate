@@ -6,7 +6,7 @@
   const [
     { app, go, query, toast, requestStepUp },
     { api },
-    { ago, date },
+    { ago, date, duration },
     { supported, register, problem },
     Alert,
     Badge,
@@ -39,17 +39,28 @@
   let passkeys = []
   let keys = []
   let keysLimit = 0
+  let session = null
   const load = async () => {
     try {
       const account = await api("GET", "/account")
       passkeys = account.passkeys
       keys = account.keys
       keysLimit = account.keys_limit
+      session = account.session
     } catch (e) {
       toast(e.message, "error")
     }
   }
   await load()
+  // Browsers bind a session to the device just after the sign-in, which may
+  // be after this page loads: look again once.
+  $attached(() => {
+    const timer = session && !session.bound && setTimeout(load, 5000)
+    const off = $detached(() => {
+      clearTimeout(timer)
+      off()
+    })
+  })
 
   let tab = ["keys", "passkeys"].includes(query("tab")) ? query("tab") : "profile"
   if (tab === "passkeys" && !app.passkeys) tab = "profile"
@@ -249,6 +260,11 @@
 <div :if="tab === 'profile'" role="tabpanel" aria-label="Account">
 <Card title="Profile">
   <Facts columns="3" :items="profile" />
+</Card>
+<Card :if="session" title="This session">
+  <template :slot.aside><Badge :tone="session.bound ? 'ok' : 'neutral'">{{ session.bound ? "Bound to this device" : "Not bound to this device" }}</Badge></template>
+  <p :if="session.bound" class="muted">This browser keeps a key on this device and renews the session with it, so a copied cookie stops working within minutes. The session lasts {{ duration(session.idle_minutes) }} without use.</p>
+  <p :else class="muted">This browser has not bound the session to the device: it may not support it (DBSC), or not on this device. A copied cookie works elsewhere for as long as the session. The session lasts {{ duration(session.idle_minutes) }} without use.</p>
 </Card>
 </div>
 
